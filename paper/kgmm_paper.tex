@@ -1,0 +1,270 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+
+\title{Anticipatory Memory for Multi-Agent Workflows:\\
+Knowledge-Graph Nodes as Markov States for Predictive Context Prefetch}
+\author{Yashvardhan Goel \\ \texttt{yashvardhan090202@gmail.com}}
+\date{June 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Every production memory system for LLM agents---Zep, Mem0, Supermemory---is \emph{reactive}: retrieval begins when a query arrives, placing a blocking round-trip on the critical path of every agent handoff. We propose and evaluate an \emph{anticipatory} memory layer (\textsc{kgmm}) in which knowledge-graph nodes double as Markov states: transition edges, learned by counting observed session sequences, predict the next state, and context for the predicted states is prefetched \emph{before} the next message arrives. On 1{,}677 held-out transitions from real SWE-agent trajectories, the transition layer predicts the next state with 81.1\% top-1 / 97.9\% top-3 accuracy, serving 93.3\% of agent handoffs from a prefetch cache. Measured live against a production memory API (Supermemory), reactive retrieval costs 0.9--1.6\,s per handoff; anticipatory hits cost effectively zero, a ${\sim}15\times$ expected critical-path reduction at full miss pricing. A blind LLM-judged quality evaluation shows the layer is complementary to---not a replacement for---a strong content backend: with naive graph-statistics bundles the system loses to Supermemory on context usefulness (1.68 vs.\ 3.17 of 10), but layered over an open-source temporal knowledge graph (Graphiti) it wins 36--4 (4.60 vs.\ 2.45). Finally, a live end-to-end multi-agent pipeline experiment maps the approach's operating envelope: hit rate reaches 93\% when states derive from structured signals (tool calls), but plateaus at 25\% when states must be inferred from free agent prose under limited workflow history, regardless of extractor sophistication. We conclude that anticipation is a backend-agnostic timing layer whose accuracy is governed by state-extraction consistency and workflow-history depth, and we derive a concrete design rule for agent frameworks: \emph{agents should emit structured state}.
+\end{abstract}
+
+\section{Introduction}
+
+Multi-agent LLM pipelines pay a memory tax at every handoff. When agent $i$ completes and agent $i{+}1$ begins, the orchestrator typically performs a retrieval round-trip---embedding the query, searching a vector or graph store, assembling context---while the pipeline blocks. A ten-agent pipeline with three retrieval cycles per agent incurs thirty blocking round-trips; at the 0.9--1.6\,s per query we measure against a production memory API (\S\ref{sec:latency}), retrieval alone can add tens of seconds of dead time per task.
+
+All deployed memory systems we are aware of are \emph{reactive}: the query triggers retrieval. This paper evaluates the complementary \emph{push} model:
+
+\begin{quote}
+\textbf{Hypothesis.} If knowledge-graph nodes are treated as Markov states and transition probabilities are learned from observed session sequences, then context for likely next states can be prefetched during upstream agent execution, (a)~removing retrieval from the handoff critical path (latency), and (b)~bounding and sharpening injected context (token management).
+\end{quote}
+
+The architectural insight that makes this cheap is that a knowledge graph already solves the two hard problems of applying Markov chains to conversation: \emph{state definition} (entity extraction produces nodes) and \emph{state normalization} (entity resolution merges paraphrases). Transition probabilities then emerge from counting---no training, no GPU.
+
+We report a complete experimental arc: prediction accuracy on real human and agent workloads (\S\ref{sec:prediction}), live latency and token measurements against Supermemory (\S\ref{sec:latency}), a blind quality evaluation that produced an instructive negative result and its resolution (\S\ref{sec:quality}), and a live end-to-end multi-agent pipeline that maps where the approach works and where it does not (\S\ref{sec:e2e}).
+
+\section{Related Work}
+
+\textbf{Zep / Graphiti}~\cite{zep} build a temporal knowledge graph over conversations with LLM-based entity extraction and hybrid retrieval; retrieval is query-triggered. \textbf{Mem0}~\cite{mem0} maintains consolidated memories with LLM write/update operations; retrieval is query-triggered. \textbf{Supermemory}~\cite{supermemory} is a hosted memory API with multi-modal ingestion, hybrid search and reranking, reporting sub-second retrieval and strong LongMemEval recall; retrieval is query-triggered. \textbf{MemGPT}~\cite{memgpt} manages a memory hierarchy via agent-controlled paging---agent-initiated, but still pull-based. \textbf{GraphRAG}~\cite{graphrag} popularized entity-centric KG construction for retrieval. None of these systems model \emph{transition probabilities between states} or perform \emph{anticipatory prefetch}; to our knowledge the push layer evaluated here is novel. Our design deliberately layers on top of such systems rather than competing with their content pipelines (\S\ref{sec:quality}).
+
+\section{System Design}
+\label{sec:design}
+
+\subsection{One graph, two edge types}
+Nodes are entities/states (e.g.\ \texttt{migration\_conflict}, \texttt{test\_execution}). \emph{Semantic edges} encode what is true (\texttt{migration\_conflict --resolved\_by--> fake\_flag}). \emph{Transition edges} encode what tends to follow, as decayed observation counts per scope (one scope per user/project plus a global scope).
+
+\subsection{Transition learning}
+A session's per-message primary states are consecutive-deduplicated; each adjacent pair increments a transition edge in the personal and global scopes. Counts decay as $c_{\text{eff}} = c \cdot e^{-\lambda_d \, \Delta t_{\text{days}}}$. Cold start blends personal and global distributions:
+\begin{equation}
+P(t \mid s, u) \;=\; \lambda\, P_u(t \mid s) + (1-\lambda)\, P_G(t \mid s), \qquad \lambda = \min\!\bigl(1, \, n_u / 20\bigr),
+\end{equation}
+where $n_u$ is the user's session count. Probabilities are computed on read by normalizing decayed counts; there are no trained parameters.
+
+\subsection{Forward simulation and prefetch}
+On each state activation, a forward walk returns the top-$k$ next states (optionally depth-2 with path-product probabilities). A prefetch coordinator builds a context bundle per predicted state within a token budget allocated proportional to probability, and parks bundles in a cache. When the next message arrives, its state is resolved: a cache hit delivers context with zero blocking retrieval; a miss falls back to a reactive fetch. A confidence gate (only act when $\max_t P(t\mid s) \ge 0.4$) limits context poisoning by wrong predictions. Bundle \emph{content} is supplied by a pluggable backend (\texttt{fact\_source}); we evaluate both naive graph-statistics bundles and a Graphiti/Neo4j semantic backend.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\textbf{Datasets.} (D1)~\emph{Personal coding sessions}: 53 Claude Code session transcripts (1{,}736 user messages, 11 projects) from one developer. States derive from user-message text plus per-turn dominant assistant \emph{tool activity} (edit/read/test/git/\ldots), which raised usable state-sequence length from 2.1 to 33.8 states/session. (D2)~\emph{Public agent trajectories}: 300 trajectories from SWE-smith (SWE-agent + Claude~3.7 solving GitHub issues)~\cite{swesmith}; states derive from tool calls plus a topic state extracted from the issue. The topic ontology is \emph{induced from the training split only} (document-frequency mining with boilerplate ceilings; 12 problem-category nodes; 84\% issue coverage)---no hand-written ontology is used for D2.
+
+\textbf{Protocol.} Chronological 70/30 split; \emph{prequential} evaluation on the test split (every transition is predicted before it is learned). Each project/repo acts as a personal scope, exercising the cold-start blend. Baselines: \emph{random} (analytic $k/|S|$), \emph{uncond} (most frequent successor states, ignoring source), \emph{previous} (return to previous state).
+
+\section{Experiment 1: Next-State Prediction}
+\label{sec:prediction}
+
+\begin{table}[h]
+\centering
+\caption{Prequential next-state prediction on held-out transitions.}
+\label{tab:prediction}
+\begin{tabular}{l cc cc}
+\toprule
+& \multicolumn{2}{c}{D1: human sessions (464 tr.)} & \multicolumn{2}{c}{D2: agent trajectories (1{,}677 tr.)} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+Method & Top-1 & Top-3 & Top-1 & Top-3 \\
+\midrule
+Markov (ours) & \textbf{37.5\%} & \textbf{66.2\%} & \textbf{81.1\%} & \textbf{97.9\%} \\
+Most-frequent successor & 30.2\% & 61.9\% & 41.4\% & 88.6\% \\
+Previous-state & 31.7\% & --- & 63.3\% & --- \\
+Random & 2.1\% & 6.4\% & 5.3\% & 15.8\% \\
+\midrule
+Gate fired ($p\ge0.4$) & \multicolumn{2}{c}{39.0\% of steps} & \multicolumn{2}{c}{98.4\% of steps} \\
+Hit rate when fired (top-3) & \multicolumn{2}{c}{85.6\%} & \multicolumn{2}{c}{97.9\%} \\
+\textbf{Served from cache (overall)} & \multicolumn{2}{c}{\textbf{33.4\%}} & \multicolumn{2}{c}{\textbf{96.4\%}} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=9pt, width=0.92\textwidth, height=6cm,
+    ylabel={Top-3 accuracy (\%)}, ymin=0, ymax=105,
+    symbolic x coords={Random, Most-frequent, Markov ours},
+    xtick=data, legend pos=north west, ymajorgrids,
+    enlarge x limits=0.25, legend style={font=\small},
+    nodes near coords, every node near coord/.append style={font=\footnotesize},
+]
+\addplot coordinates {(Random, 6.4) (Most-frequent, 61.9) (Markov ours, 66.2)};
+\addplot coordinates {(Random, 15.8) (Most-frequent, 88.6) (Markov ours, 97.9)};
+\legend{D1: human sessions, D2: agent trajectories}
+\end{axis}
+\end{tikzpicture}
+\caption{Top-3 next-state prediction. Agent workflows (D2) are far more Markov-structured than human sessions (D1)---precisely the multi-agent setting the hypothesis targets. The Markov layer's largest margin over the unconditional baseline is on top-1 (81.1\% vs.\ 41.4\% on D2), i.e.\ source-conditioning carries real signal.}
+\label{fig:prediction}
+\end{figure}
+
+Two findings. First, real workflows contain exploitable Markov structure, and dramatically more so for agents than for humans: 96.4\% of agent handoffs versus 33.4\% of human-session handoffs can be served from a prefetch cache. Second, the system knows when it knows: when the confidence gate fires, top-3 precision is 85.6--97.9\%, which is what makes prefetching safe to act on.
+
+\section{Experiment 2: Live Latency and Tokens vs.\ Supermemory}
+\label{sec:latency}
+
+We replayed held-out sessions against (a)~Supermemory's production API (\texttt{/v3/documents} ingestion of training data, blocking \texttt{/v4/search} per handoff) and (b)~\textsc{kgmm}'s prefetch cache, with identical train/test splits.
+
+\begin{table}[h]
+\centering
+\caption{Live head-to-head per handoff. SM = Supermemory (hosted, reactive); kgmm = anticipatory, in-process. D1: 200 user-message handoffs; D2: 150 agent-step handoffs.}
+\label{tab:latency}
+\begin{tabular}{l rr rr}
+\toprule
+& \multicolumn{2}{c}{D1: human sessions} & \multicolumn{2}{c}{D2: agent trajectories} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ & SM & kgmm & SM & kgmm \\
+\midrule
+Avg latency / handoff & 1245.6\,ms & 0.048\,ms & 1168.8\,ms & 0.016\,ms \\
+p50 latency & 962.3\,ms & 0.051\,ms & 920.2\,ms & 0.014\,ms \\
+p95 latency & 2697.5\,ms & 0.104\,ms & 2557.7\,ms & 0.033\,ms \\
+Total blocking & 249.1\,s & 0.010\,s & 175.3\,s & 0.002\,s \\
+Avg tokens injected & 88 & 155 & 111 & 130 \\
+Prefetch hit rate & --- & 47.5\% & --- & \textbf{93.3\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=14pt, width=0.8\textwidth, height=6cm,
+    ylabel={Expected blocking per handoff (ms)},
+    symbolic x coords={Reactive measured SM, Anticipatory at 47.5\% hits, Anticipatory at 93.3\% hits},
+    xtick=data, x tick label style={font=\small, text width=3.4cm, align=center},
+    ymin=0, ymajorgrids, nodes near coords,
+    enlarge x limits=0.25,
+]
+\addplot coordinates {(Reactive measured SM, 1207) (Anticipatory at 47.5\% hits, 634) (Anticipatory at 93.3\% hits, 81)};
+\end{axis}
+\end{tikzpicture}
+\caption{Backend-independent framing: expected blocking equals $(1-\text{hit rate}) \times L$ for any reactive backend latency $L$ (here $L \approx 1207$\,ms, the mean of the two measured Supermemory runs). At the agent-trajectory hit rate, anticipation removes ${\sim}93\%$ of expected blocking---a ${\sim}15\times$ reduction even charging misses at the full measured price.}
+\label{fig:blocking}
+\end{figure}
+
+\textbf{Honest framing.} The raw latency ratio overstates the win: Supermemory's figures include network RTT while \textsc{kgmm} ran in-process, and a self-hosted reactive store would narrow the absolute gap. The durable, backend-independent claim is the hit rate (Fig.~\ref{fig:blocking}): on $h$ of handoffs, retrieval is removed from the critical path entirely, so expected blocking is $(1-h) \cdot L$ for \emph{any} reactive backend latency $L$.
+
+\textbf{Tokens.} Quantitatively a tie (and slightly against us): Supermemory injects fewer raw tokens. The hypothesis' token claim is \emph{not} confirmed as an injection-volume win; it resolves qualitatively in \S\ref{sec:quality}. Speculative waste is real: 61--93\% of prefetched bundles were never consumed; with a paid backend this is a tunable cost (top-$k$ vs.\ hit rate).
+
+\section{Experiment 3: Blind Context-Quality Evaluation}
+\label{sec:quality}
+
+Token \emph{counts} ignore token \emph{value}. At 40 held-out agent handoffs we captured both systems' contexts plus ground truth (the agent's actual next steps), and a blind LLM judge (contexts labeled A/B, order randomized, no system names) scored each 0--10 for usefulness toward the actual next step.
+
+\begin{table}[h]
+\centering
+\caption{Blind-judged context quality (40 handoffs per round). v1 = \textsc{kgmm} with graph-statistics bundles; v2 = \textsc{kgmm} with Graphiti/Neo4j content backend under the same prediction layer.}
+\label{tab:quality}
+\begin{tabular}{l rr rr}
+\toprule
+& \multicolumn{2}{c}{Round 1} & \multicolumn{2}{c}{Round 2} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & SM & kgmm v1 & SM & kgmm v2 \\
+\midrule
+Mean usefulness (0--10) & \textbf{3.17} & 1.68 & 2.45 & \textbf{4.60} \\
+Head-to-head wins & \textbf{22} & 17 & 4 & \textbf{36} \\
+Avg tokens / context & 100 & 143 & 100 & 161 \\
+Usefulness / 100 tokens & \textbf{3.18} & 1.17 & 2.45 & \textbf{2.86} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=14pt, width=0.75\textwidth, height=6cm,
+    ylabel={Mean usefulness (0--10)}, ymin=0, ymax=6,
+    symbolic x coords={kgmm v1: graph stats, Supermemory, kgmm v2: +Graphiti},
+    xtick=data, x tick label style={font=\small, text width=3.0cm, align=center},
+    ymajorgrids, nodes near coords, enlarge x limits=0.25,
+]
+\addplot coordinates {(kgmm v1: graph stats, 1.68) (Supermemory, 2.81) (kgmm v2: +Graphiti, 4.60)};
+\end{axis}
+\end{tikzpicture}
+\caption{Blind-judged context usefulness (Supermemory shown as the mean of its two rounds, 3.17 and 2.45). The prediction layer is identical in v1 and v2; only the bundle \emph{content} source changes. Timing (ours) $\times$ content (a real KG) beats reactive retrieval on both speed and quality.}
+\label{fig:quality}
+\end{figure}
+
+\textbf{The negative result and its resolution.} v1 lost: judges consistently noted that bundles ``correctly predict the next activity but provide only statistical metadata.'' The prediction layer was never the problem (it placed context for the right states 87.5--93.3\% of the time); the \emph{content at the nodes} was thin. Swapping the bundle source for Graphiti hybrid search (LLM-extracted entities and relationship facts in Neo4j; queries scoped to the repo and phrased per \emph{predicted} state) reversed the verdict to 36--4 while the hit rate held at 87.5\%. Graphiti bundle construction costs ${\sim}424$\,ms (p95 779\,ms), but on hits this work happens off the critical path---which is the entire thesis. Attribution matters: the content win is borrowed from an open-source KG; the novel contribution is the timing layer that decides \emph{when} and \emph{for what} to query it.
+
+\section{Experiment 4: Live End-to-End Multi-Agent Pipeline}
+\label{sec:e2e}
+
+Finally we ran the full loop live: 4 held-out issues, each processed by a real pipeline (Planner $\rightarrow$ Investigator $\rightarrow$ Fixer $\rightarrow$ Verifier; live \texttt{claude} haiku calls), with retrieval from both backends in reactive and anticipatory arms. The transition model was bootstrapped by first running the pipeline on training issues. Pipeline state is \emph{stage-qualified}, $(\text{stage}, \text{topic})$---a design forced by an early failure: with topic-only states, consecutive deduplication erases the persistence transitions that dominate fixed pipelines, making them unlearnable.
+
+\begin{table}[h]
+\centering
+\caption{Live four-cell pipeline experiment (4 tasks $\times$ 4 agents; 12 handoffs per cell; 22 bootstrap runs; hybrid LLM state extractor). ``Blocked'' is time blocked on retrieval, the controlled metric; wall-clock is dominated by LLM-agent variance.}
+\label{tab:e2e}
+\begin{tabular}{ll rrr}
+\toprule
+Backend & Arm & Wall & Blocked & Hit rate \\
+\midrule
+Graphiti & reactive & 194.5\,s & 6.99\,s & --- \\
+Graphiti & anticipatory & 262.4\,s & 6.85\,s & 4/12 \\
+Supermemory & reactive & 220.7\,s & 18.84\,s & --- \\
+Supermemory & anticipatory & 173.0\,s & 21.79\,s & 2/12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=14pt, width=0.85\textwidth, height=6cm,
+    ylabel={Prefetch hit rate (\%)}, ymin=0, ymax=105,
+    symbolic x coords={Live prose -- 6 boots, Live prose -- 22 boots, Human sessions replay, Agent trajectories replay},
+    xtick=data, x tick label style={font=\small, text width=2.6cm, align=center},
+    ymajorgrids, nodes near coords, enlarge x limits=0.15,
+]
+\addplot coordinates {(Live prose -- 6 boots, 4) (Live prose -- 22 boots, 25) (Human sessions replay, 47.5) (Agent trajectories replay, 93.3)};
+\end{axis}
+\end{tikzpicture}
+\caption{The operating envelope. Hit rate is governed by state-extraction consistency and workflow-history depth: structured states with deep history (right) vs.\ free-prose states with shallow history (left).}
+\label{fig:envelope}
+\end{figure}
+
+\textbf{Findings.} (1)~The mechanism works end-to-end: predictions fired during live agent execution, prefetch threads overlapped real LLM calls, and hits delivered context with zero blocking. (2)~The Supermemory latency result replicated a third time: reactive blocking $3.2\times$ Graphiti's ($\sim$1.6\,s vs.\ $\sim$0.5\,s per query). (3)~Hit rate plateaued at 25\%, far below replay levels, \emph{regardless of extractor}: a regex extractor over induced states gave 25\%; an LLM extractor with embedding-based state resolution---which provably normalizes paraphrases to a shared canon---gave 8\% at 6 bootstrap runs and 25\% at 22. The diagnosis is twofold: (a)~free agent prose is genuinely high-entropy at the topic level (a faithful extractor \emph{correctly} assigns different aspects to Planner/Investigator/Fixer outputs, diffusing the transition matrix), and (b)~22 pipeline runs supply ${\sim}1$ observation per transition pair against the ${\sim}5$--7 needed for probabilities to stabilize---a cold-start bound that production systems amortize across accumulated history but a from-scratch experiment must pay explicitly.
+
+\section{Discussion}
+
+\textbf{Hypothesis scorecard.} \emph{Latency: confirmed.} Anticipation removes retrieval from the critical path on a fraction of handoffs equal to the hit rate; with structured agent states that fraction is 93\%, worth ${\sim}15\times$ in expected blocking against a measured production API. \emph{Token management: partially confirmed.} Injection volume is a tie; injected-token \emph{quality} wins decisively (36--4) once the prediction layer is paired with a real content backend, and prefetch additionally bounds injection by budget---but speculative waste (61--93\% unconsumed bundles) is a real cost to tune.
+
+\textbf{The right architecture is a layer, not a system.} The quality experiment makes the strategic point empirically: the anticipation layer should sit \emph{on top of} whichever content backend is strongest (Graphiti here; Supermemory's own API would also serve), deciding when and for what to fetch. Nothing in a reactive architecture can replicate this without rebuilding the transition layer.
+
+\textbf{The operating envelope is the headline for practitioners} (Fig.~\ref{fig:envelope}). Anticipation accuracy is set by (i)~state-extraction consistency and (ii)~workflow-history depth. Tool calls and pipeline stages are consistent for free; prose is not. The actionable design rule for agent frameworks: \emph{agents should emit structured state} (a one-line output convention), which moves live systems onto the 93\% curve without any modeling change.
+
+\section{Limitations}
+D1 covers a single developer (53 sessions). Quality judging used a single LLM judge (blind and order-randomized, but model-graded). The live latency comparison includes network RTT for the hosted system and not for ours; we therefore base claims on the backend-independent hit-rate formulation. The D2 state space is small (19 states), inflating top-3 baselines; the top-1 margin (+39.7 points) is the more meaningful gap. The e2e experiment is small (12 handoffs/cell) and its wall-clock is noise-dominated by agent-call variance; we report blocked-time as the controlled metric. Retrieval quality of the underlying backends was compared only via the proxy judge, not by re-executing agents with injected context.
+
+\section{Future Work}
+(1)~A structured-state output protocol for agent frameworks, predicted to recover replay-level hit rates live; (2)~replication on OpenHands trajectories; (3)~cost-aware prefetch: entropy-adaptive top-$k$ and depth-2 lookahead during long agent steps; (4)~gate calibration ($p\ge0.4$ was asserted, not swept); (5)~decay validation under workflow drift; (6)~packaging as backend-agnostic middleware (\texttt{fact\_source} adapters for Graphiti, Supermemory, Mem0) with the dashboard metric ``\% of retrievals served before they were asked.''
+
+\section{Conclusion}
+Treating KG nodes as Markov states turns a memory store into a predictor. On real agent workloads the resulting anticipation layer serves 93\% of handoffs before they ask, converts a production memory API's ${\sim}1.2$\,s reactive round-trip into off-critical-path work, and---paired with an open-source knowledge graph for content---beats that API 36--4 on blind-judged context quality. The same experiments that validate the layer also bound it: its accuracy is the accuracy of state extraction times the depth of workflow history. Within multi-agent pipelines, where structure is abundant and handoffs are many, anticipatory memory converts dead retrieval time into throughput.
+
+\begin{thebibliography}{9}
+\bibitem{zep} Rasmussen, P.\ et al. \emph{Zep: A Temporal Knowledge Graph Architecture for Agent Memory.} 2025. Graphiti: \url{https://github.com/getzep/graphiti}.
+\bibitem{mem0} Chhikara, P.\ et al. \emph{Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory.} arXiv:2504.19413, 2025.
+\bibitem{supermemory} Supermemory. \emph{Memory API for the AI era.} \url{https://supermemory.ai}, accessed June 2026.
+\bibitem{memgpt} Packer, C.\ et al. \emph{MemGPT: Towards LLMs as Operating Systems.} arXiv:2310.08560, 2023.
+\bibitem{graphrag} Edge, D.\ et al. \emph{From Local to Global: A Graph RAG Approach to Query-Focused Summarization.} arXiv:2404.16130, 2024.
+\bibitem{swesmith} Yang, J.\ et al. \emph{SWE-smith: Scaling Data for Software Engineering Agents.} 2025. Trajectories: \texttt{SWE-bench/SWE-smith-trajectories}.
+\end{thebibliography}
+
+\appendix
+\section{Reproducibility}
+All experiments are reproducible from the project repository, organized by system version. \texttt{eval/v1/coverage\_report.py} (D1 parsing and ontology coverage); \texttt{eval/v1/predict\_eval.py} (D1 prediction); \texttt{eval/v1/swe\_eval.py} (D2 download, induced ontology, prediction, Supermemory comparison); \texttt{eval/v1/supermemory\_compare.py} (D1 live head-to-head); \texttt{eval/v1/quality\_eval.py} and \texttt{eval/v2/graphiti\_v2.py} (blind quality rounds; Graphiti ingestion); \texttt{eval/v3/pipeline\_e2e.py} (live four-cell pipeline). The core library (\texttt{kgmm/}) is dependency-free Python; the v2 content backend uses Neo4j~5 (Docker) and \texttt{graphiti-core}~0.29.2 with OpenAI \texttt{gpt-4.1-mini} extraction and \texttt{text-embedding-3-small}. The blind judge ran on Claude Sonnet via headless CLI. Prequential protocol throughout: test transitions are predicted before they are learned; ontologies are induced from training splits only.
+
+\end{document}

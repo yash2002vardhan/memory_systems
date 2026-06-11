@@ -1,0 +1,72 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.pyc
+*.pkl
+*.pickle
+
+# Virtual environments
+.env/
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# VSCode
+.vscode/
+
+# Test and coverage
+.coverage
+.tox/
+.nox/
+.pytest_cache/
+.cache/
+htmlcov/
+coverage.xml
+
+# Jupyter/IPython
+.ipynb_checkpoints
+
+# Mac/Linux system
+.DS_Store
+*.swp
+*.swo
+
+# Neo4j database files (if running locally)
+data/
+logs/
+import/
+certificates/
+run/
+
+# Anthropic/secret keys and local secrets
+*.env
+.env.*
+
+# MyPy, Pylint, Bandit, etc.
+.mypy_cache/
+.pyre/
+.pyright/
+.dmypy.json
+.pytype/
+.pylint.d/
+
+# Build outputs
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Graphiti and Zep logs (if any)
+graphiti.log
+zep.log
+
+# Editor backup files
+*~
+*.bak
+*.tmp
+
