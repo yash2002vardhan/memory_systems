@@ -4,6 +4,14 @@ The core library (`../kgmm/`) is shared by all versions: v2 and v3 are layers
 on top of it, not rewrites. Each version folder holds the experiments that
 introduced and tested that layer.
 
+> **Code state:** only the tested v3 closure is active. Inactive (commented
+> out in place, marked `COMMENTED OUT`): `common/transcripts.py`,
+> `v1/coverage_report.py`, `v1/predict_eval.py`, the D1 half of
+> `v1/supermemory_compare.py` (its API client stays active — v3 imports it),
+> and `v1/quality_eval.py`'s `collect()` (superseded by `v2/graphiti_v2.py
+> --collect`; the judge/report stay active). Historical D1 results below are
+> kept for the record.
+
 ```
 common/   shared transcript parsing (Claude Code .jsonl -> state sequences)
 data/     cached datasets + experiment outputs (SWE trajectories, judge verdicts)

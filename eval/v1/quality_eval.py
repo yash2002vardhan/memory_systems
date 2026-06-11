@@ -23,74 +23,78 @@ import json
 import random
 import subprocess
 import sys
-import time
+# import time  # COMMENTED OUT (not in tested v3): only used by collect() below
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from kgmm.prefetch import PrefetchCoordinator, estimate_tokens
-from kgmm.simulation import ForwardSimulator
-from kgmm.graph import GLOBAL
-from kgmm.transitions import dedup_consecutive
-from eval.v1.supermemory_compare import api_key, sm_request, response_text
-from eval.v1.swe_eval import load_trajectories, warm_up
+from kgmm.prefetch import estimate_tokens
+# COMMENTED OUT (not in tested v3): imports below served only collect(),
+# the v1-content sample collection, superseded by eval/v2/graphiti_v2.py --collect.
+# from kgmm.prefetch import PrefetchCoordinator
+# from kgmm.simulation import ForwardSimulator
+# from kgmm.graph import GLOBAL
+# from kgmm.transitions import dedup_consecutive
+# from eval.v1.supermemory_compare import api_key, sm_request, response_text
+# from eval.v1.swe_eval import load_trajectories, warm_up
 
 SAMPLES_FILE = Path(__file__).parent.parent / "data" / "quality_samples.jsonl"
 VERDICTS_FILE = Path(__file__).parent.parent / "data" / "quality_verdicts.jsonl"
 
 
-# --- collect -------------------------------------------------------------------
-
-def collect(n_samples: int) -> None:
-    key = api_key()
-    train, test = load_trajectories()
-    store, model, clock = warm_up(train)
-    simulator = ForwardSimulator(model)
-    prefetcher = PrefetchCoordinator(store, min_probability=0.05)
-
-    samples = []
-    for t in test:
-        seq = dedup_consecutive(t["states"])
-        texts = t["texts"]
-        prefetcher.prefetch([])
-        for i, state in enumerate(seq):
-            step_text = texts[i - 1] if 0 < i <= len(texts) else t["issue"][:300]
-            if len(samples) < n_samples and i + 1 < len(seq):
-                data, _ = sm_request("/v4/search", {
-                    "q": step_text[:500], "containerTag": t["repo"], "limit": 5,
-                }, key)
-                sm_context = response_text(data)[:2000]
-                bundle, _was = prefetcher.consume(state)
-                next_steps = [s for s in texts[i:i + 2] if s]
-                samples.append({
-                    "repo": t["repo"],
-                    "issue": t["issue"][:600],
-                    "current_state": state,
-                    "current_step": step_text[:400],
-                    "actual_next": " | ".join(next_steps)[:600] or seq[i + 1],
-                    "sm_context": sm_context,
-                    "kg_context": bundle.render()[:2000],
-                })
-                time.sleep(0.05)
-
-            predictions = simulator.predict(t["repo"], state, k=3,
-                                            min_probability=0.05, now=clock)
-            prefetcher.prefetch(predictions)
-            if i + 1 < len(seq):
-                store.record_transition(t["repo"], state, seq[i + 1], now=clock)
-                store.record_transition(GLOBAL, state, seq[i + 1], now=clock)
-        store.increment_session_count(t["repo"])
-        clock += 600
-        if len(samples) >= n_samples:
-            break
-
-    SAMPLES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(SAMPLES_FILE, "w") as f:
-        for s in samples:
-            f.write(json.dumps(s) + "\n")
-    print(f"collected {len(samples)} samples -> {SAMPLES_FILE}")
-
-
+# --- COMMENTED OUT (not in tested v3): v1-content sample collection (graph-statistics bundles); superseded by eval/v2/graphiti_v2.py --collect, which feeds the same judge/report below ---
+# # --- collect -------------------------------------------------------------------
+#
+# def collect(n_samples: int) -> None:
+#     key = api_key()
+#     train, test = load_trajectories()
+#     store, model, clock = warm_up(train)
+#     simulator = ForwardSimulator(model)
+#     prefetcher = PrefetchCoordinator(store, min_probability=0.05)
+#
+#     samples = []
+#     for t in test:
+#         seq = dedup_consecutive(t["states"])
+#         texts = t["texts"]
+#         prefetcher.prefetch([])
+#         for i, state in enumerate(seq):
+#             step_text = texts[i - 1] if 0 < i <= len(texts) else t["issue"][:300]
+#             if len(samples) < n_samples and i + 1 < len(seq):
+#                 data, _ = sm_request("/v4/search", {
+#                     "q": step_text[:500], "containerTag": t["repo"], "limit": 5,
+#                 }, key)
+#                 sm_context = response_text(data)[:2000]
+#                 bundle, _was = prefetcher.consume(state)
+#                 next_steps = [s for s in texts[i:i + 2] if s]
+#                 samples.append({
+#                     "repo": t["repo"],
+#                     "issue": t["issue"][:600],
+#                     "current_state": state,
+#                     "current_step": step_text[:400],
+#                     "actual_next": " | ".join(next_steps)[:600] or seq[i + 1],
+#                     "sm_context": sm_context,
+#                     "kg_context": bundle.render()[:2000],
+#                 })
+#                 time.sleep(0.05)
+#
+#             predictions = simulator.predict(t["repo"], state, k=3,
+#                                             min_probability=0.05, now=clock)
+#             prefetcher.prefetch(predictions)
+#             if i + 1 < len(seq):
+#                 store.record_transition(t["repo"], state, seq[i + 1], now=clock)
+#                 store.record_transition(GLOBAL, state, seq[i + 1], now=clock)
+#         store.increment_session_count(t["repo"])
+#         clock += 600
+#         if len(samples) >= n_samples:
+#             break
+#
+#     SAMPLES_FILE.parent.mkdir(parents=True, exist_ok=True)
+#     with open(SAMPLES_FILE, "w") as f:
+#         for s in samples:
+#             f.write(json.dumps(s) + "\n")
+#     print(f"collected {len(samples)} samples -> {SAMPLES_FILE}")
+#
+#
 # --- judge ---------------------------------------------------------------------
 
 JUDGE_PROMPT = """\
@@ -186,7 +190,7 @@ def main() -> None:
     parser.add_argument("--report", action="store_true")
     args = parser.parse_args()
     if args.collect:
-        collect(args.collect)
+        sys.exit("collect() is commented out (v1-only); use eval/v2/graphiti_v2.py --collect")
     elif args.judge:
         judge()
     elif args.report:

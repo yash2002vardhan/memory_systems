@@ -12,24 +12,20 @@ next agent happens while the upstream agent is still running — a throughput
 multiplier, plus token control (only top-k probable states get context,
 within a budget).
 
-## Quick start
+> **Code state:** only the tested **v3** system is active. Superseded v1
+> code (the `Memory` facade, the Anthropic `LLMExtractor`, the synthetic
+> demo, and the personal-transcript evals) is commented out in place with
+> explanatory headers — grep for `COMMENTED OUT` to find it.
+
+## Quick start (v3)
 
 ```bash
-python3 examples/multi_agent_demo.py     # no dependencies, stdlib only
-```
+# prediction eval on real SWE-agent trajectories (no keys needed)
+python3 eval/v1/swe_eval.py --download 300
+python3 eval/v1/swe_eval.py --eval
 
-Sample output:
-
-```
-agent      state                  retrieval      latency  tokens
-------------------------------------------------------------------
-Planner    django_models          cold fetch       250ms       9
-           └─ prefetching for: migration_conflict (p=1.00)
-Coder      migration_conflict     prefetch HIT       2ms       9
-...
-blocking retrieval latency :    1000ms (reactive baseline)
-with anticipatory prefetch :     256ms (74% reduction)
-context tokens per handoff : 192 (naive full-graph dump) vs 8 avg (budgeted)
+# full live pipeline (needs Neo4j container, OpenAI + Supermemory keys)
+.venv/bin/python eval/v3/pipeline_e2e.py --tasks 4 --bootstrap 22 --backend both
 ```
 
 ## API

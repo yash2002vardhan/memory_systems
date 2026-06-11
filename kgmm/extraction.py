@@ -14,7 +14,7 @@ Two interchangeable extractors:
 
 from __future__ import annotations
 
-import json
+# import json  # COMMENTED OUT (not in tested v3): only used by LLMExtractor below
 import re
 from dataclasses import dataclass, field
 
@@ -106,56 +106,57 @@ class RuleBasedExtractor:
         return edges
 
 
-EXTRACTION_PROMPT = """\
-Extract entities and relationships from this message.
-
-Return JSON only:
-{{
-  "entities": [
-    {{"name": "...", "type": "technology|problem|resolution|concept", "confidence": 0.0}}
-  ],
-  "relationships": [
-    {{"source": "...", "type": "resolved_by|caused_by|requires|uses|part_of", "target": "..."}}
-  ]
-}}
-
-Message: {message}
-
-Rules:
-- Entity names should be specific but reusable (e.g. "celery_tasks" not "celery task retry infinite loop")
-- Use lowercase snake_case names
-- Only extract entities with confidence > 0.7
-- Only extract relationships with clear semantic meaning
-- Do not extract generic filler entities
-"""
-
-
-class LLMExtractor:
-    """Open extraction via a small fast model. Requires `anthropic` + API key."""
-
-    def __init__(self, model: str = "claude-haiku-4-5-20251001"):
-        import anthropic  # deferred so the core package stays stdlib-only
-
-        self._client = anthropic.Anthropic()
-        self._model = model
-
-    def extract(self, message: str) -> Extraction:
-        response = self._client.messages.create(
-            model=self._model,
-            max_tokens=1024,
-            messages=[{"role": "user", "content": EXTRACTION_PROMPT.format(message=message)}],
-        )
-        text = response.content[0].text
-        # Tolerate fenced output
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        data = json.loads(match.group(0) if match else text)
-        entities = [
-            Entity(e["name"], e["type"], float(e.get("confidence", 1.0)))
-            for e in data.get("entities", [])
-            if float(e.get("confidence", 1.0)) > 0.7
-        ]
-        relationships = [
-            Relationship(r["source"], r["type"], r["target"])
-            for r in data.get("relationships", [])
-        ]
-        return Extraction(entities=entities, relationships=relationships)
+# --- COMMENTED OUT (not in tested v3): Anthropic-based open extraction, superseded by kgmm/llm_extraction.py (HybridExtractor, tested in v3) ---
+# EXTRACTION_PROMPT = """\
+# Extract entities and relationships from this message.
+#
+# Return JSON only:
+# {{
+#   "entities": [
+#     {{"name": "...", "type": "technology|problem|resolution|concept", "confidence": 0.0}}
+#   ],
+#   "relationships": [
+#     {{"source": "...", "type": "resolved_by|caused_by|requires|uses|part_of", "target": "..."}}
+#   ]
+# }}
+#
+# Message: {message}
+#
+# Rules:
+# - Entity names should be specific but reusable (e.g. "celery_tasks" not "celery task retry infinite loop")
+# - Use lowercase snake_case names
+# - Only extract entities with confidence > 0.7
+# - Only extract relationships with clear semantic meaning
+# - Do not extract generic filler entities
+# """
+#
+#
+# class LLMExtractor:
+#     """Open extraction via a small fast model. Requires `anthropic` + API key."""
+#
+#     def __init__(self, model: str = "claude-haiku-4-5-20251001"):
+#         import anthropic  # deferred so the core package stays stdlib-only
+#
+#         self._client = anthropic.Anthropic()
+#         self._model = model
+#
+#     def extract(self, message: str) -> Extraction:
+#         response = self._client.messages.create(
+#             model=self._model,
+#             max_tokens=1024,
+#             messages=[{"role": "user", "content": EXTRACTION_PROMPT.format(message=message)}],
+#         )
+#         text = response.content[0].text
+#         # Tolerate fenced output
+#         match = re.search(r"\{.*\}", text, re.DOTALL)
+#         data = json.loads(match.group(0) if match else text)
+#         entities = [
+#             Entity(e["name"], e["type"], float(e.get("confidence", 1.0)))
+#             for e in data.get("entities", [])
+#             if float(e.get("confidence", 1.0)) > 0.7
+#         ]
+#         relationships = [
+#             Relationship(r["source"], r["type"], r["target"])
+#             for r in data.get("relationships", [])
+#         ]
+#         return Extraction(entities=entities, relationships=relationships)
