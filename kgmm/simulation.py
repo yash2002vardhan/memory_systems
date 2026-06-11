@@ -50,3 +50,27 @@ class ForwardSimulator:
             frontier = next_frontier
         ranked = sorted(best.values(), key=lambda p: -p.probability)
         return ranked[:k]
+
+    def predict_adaptive(
+        self,
+        user_id: str,
+        current: str,
+        max_k: int = 3,
+        coverage: float = 0.8,
+        min_probability: float = 0.05,
+        now: float | None = None,
+    ) -> list[Prediction]:
+        """v4 adaptive prefetch breadth: return the smallest set of next
+        states whose cumulative probability reaches `coverage`, capped at
+        max_k. Confident chains prefetch 1 bundle; diffuse ones up to max_k;
+        hopeless ones none. Cuts speculative waste without hurting hit rate.
+        """
+        ranked = self.predict(user_id, current, k=max_k,
+                              min_probability=min_probability, now=now)
+        kept, mass = [], 0.0
+        for prediction in ranked:
+            kept.append(prediction)
+            mass += prediction.probability
+            if mass >= coverage:
+                break
+        return kept

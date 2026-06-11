@@ -59,8 +59,14 @@ def group_id(repo: str) -> str:
 
 def make_graphiti():
     from graphiti_core import Graphiti
+    from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
 
-    return Graphiti(NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD)
+    # v4: full-width text-embedding-3-small (Graphiti defaults to a 1024
+    # truncation; we standardize on the native 1536 so every component —
+    # linker, extractor resolver, Graphiti search — shares one width)
+    embedder = OpenAIEmbedder(config=OpenAIEmbedderConfig(
+        embedding_model="text-embedding-3-small", embedding_dim=1536))
+    return Graphiti(NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD, embedder=embedder)
 
 
 # --- ingest -----------------------------------------------------------------
