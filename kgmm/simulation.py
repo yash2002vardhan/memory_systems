@@ -8,6 +8,7 @@ agent pipeline is about to take several steps.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from kgmm.transitions import TransitionModel
@@ -74,3 +75,34 @@ class ForwardSimulator:
             if mass >= coverage:
                 break
         return kept
+
+    def predict_entropy_adaptive(
+        self,
+        user_id: str,
+        current: str,
+        max_k: int = 3,
+        peaked: float = 0.45,
+        diffuse: float = 0.80,
+        min_probability: float = 0.05,
+        now: float | None = None,
+    ) -> list[Prediction]:
+        """v8 breadth: size the prefetch by the normalized Shannon entropy of
+        the candidate distribution — 1 bundle when peaked (< `peaked`), 2 when
+        moderate, max_k when near-flat (>= `diffuse`).
+
+        Where the coverage rule STOPS adding bundles once kept mass reaches
+        0.8 (sometimes skipping the bundle that would have hit), this goes
+        WIDER exactly when the prediction is uncertain. The offline sweep
+        (eval/v4/breadth_sweep.py, thresholds .45/.80) measured hit rate
+        86->91.3% (SWE) and 90->92.7% (OH) vs coverage=0.8, for ~+5pt
+        speculative waste — chosen because hit rate is the priority.
+        """
+        ranked = self.predict(user_id, current, k=max_k,
+                              min_probability=min_probability, now=now)
+        if len(ranked) <= 1:
+            return ranked
+        total = sum(p.probability for p in ranked)
+        ps = [p.probability / total for p in ranked]
+        h = -sum(x * math.log(x) for x in ps if x > 0) / math.log(len(ps))
+        k = 1 if h < peaked else 2 if h < diffuse else max_k
+        return ranked[:k]

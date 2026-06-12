@@ -5,7 +5,8 @@ v4 configuration under test:
 - one Neo4j graph: Graphiti content + State nodes + LEADS_TO transitions
   + LINKED_TO state->entity bridges (kgmm/unified_graph.py)
 - retrieval by graph walk from linked entities (text search only as fallback)
-- adaptive prefetch breadth (cumulative-confidence k, max 3)
+- adaptive prefetch breadth: entropy-sized k, max 3 (v8; v4-v7 used a
+  cumulative-coverage cut — see eval/v4/breadth_sweep.py for the sweep)
 - 1536-dim embeddings end to end
 
 Phases (run in order):
@@ -334,7 +335,8 @@ def replay(ds: str, max_handoffs: int, collect_samples: int = 0):
                         "sm_context": sm_text[:2000],
                         "kg_context": bundle.render()[:2000],
                     })
-            predictions = simulator.predict_adaptive(sc, state, max_k=3, now=clock)
+            # v8: entropy-sized breadth — wider when uncertain (sweep-validated)
+            predictions = simulator.predict_entropy_adaptive(sc, state, max_k=3, now=clock)
             prefetcher.prefetch(predictions)
             if i + 1 < len(seq):
                 graph.record_transition(sc, state, seq[i + 1], now=clock)
