@@ -171,6 +171,10 @@ def ingest(ds: str, max_episodes: int = 60) -> None:
             if t["issue"].strip():
                 anchor_graph.set_episode_task_embedding(
                     f"{ds}-{i}", grp, list(anchor_embedder(t["issue"][:500])))
+            # v7: store each resolution step as its own retrievable unit
+            for j, step_text in enumerate(steps):
+                anchor_graph.add_step(f"{ds}-{i}", grp, j, step_text[:400],
+                                      list(anchor_embedder(step_text[:400])))
             if (i + 1) % 10 == 0:
                 print(f"  graphiti {i + 1}")
         await g.close()
@@ -209,6 +213,33 @@ def wire(ds: str, max_episodes: int = 60) -> None:
                         "RETURN count(a) AS c", p=f"{ds}-").single()["c"]
     graph.close()
     print(f"[{ds}] wired {wired} anchor edges; {anchors} anchor nodes")
+
+
+def wire_steps(ds: str, max_episodes: int = 60) -> None:
+    """v7 backfill: add Step nodes to episodes ingested before v7 (idempotent).
+
+    The candidate list is deterministic and matches ingest()'s, so episode
+    names line up; only embedding calls are spent — no Graphiti re-extraction.
+    Reusing the existing content graph also means v6-vs-v7 share identical
+    content, isolating the retrieval-design change from ingestion variance."""
+    train, test = load_dataset(ds)
+    test_repos = {t["repo"] for t in test[:15]}
+    chosen = [t for t in train if t["repo"] in test_repos][:max_episodes]
+    graph = open_graph()
+    embedder = OpenAIEmbedder()
+    wired = 0
+    for i, t in enumerate(chosen):
+        grp = graph_group(ds, t["repo"])
+        steps = [s for s in t["texts"] if s][:6]
+        for j, step_text in enumerate(steps):
+            graph.add_step(f"{ds}-{i}", grp, j, step_text[:400],
+                           list(embedder(step_text[:400])))
+            wired += 1
+    with graph.driver.session() as s:
+        count = s.run("MATCH (st:Step) WHERE st.group_id STARTS WITH $p "
+                      "RETURN count(st) AS c", p=f"{ds}-").single()["c"]
+    graph.close()
+    print(f"[{ds}] wired {wired} steps this pass; {count} step nodes total")
 
 
 def build(ds: str) -> None:
@@ -273,6 +304,9 @@ def replay(ds: str, max_handoffs: int, collect_samples: int = 0):
         prefetcher.prefetch([])
         for i, state in enumerate(seq):
             step_text = (texts[i - 1] if 0 < i <= len(texts) else "") or t["issue"][:300]
+            # v7: refresh the rolling step vector (off the critical path; both
+            # systems condition on the same already-revealed step text)
+            walker.update_task(step_text)
             if handoffs < max_handoffs and i + 1 < len(seq):
                 data, seconds = sm_search({
                     "q": step_text[:500], "containerTag": sm_container(ds, t["repo"]),
@@ -323,6 +357,8 @@ def replay(ds: str, max_handoffs: int, collect_samples: int = 0):
         "anchors": walker.stats.get("anchors", 0),
         "walks": walker.stats["walks"], "fallbacks": walker.stats["fallbacks"],
         "floor_rejects": walker.stats.get("floor_rejects", 0),
+        "with_steps": walker.stats.get("with_steps", 0),
+        "embed_ms": statistics.mean(walker.embed_ms) if walker.embed_ms else 0,
     }
     graph.close()
     return result, samples
@@ -411,6 +447,7 @@ def report() -> None:
         print(f"hit rate {r['hit_rate']:.1%} | bundle build avg {r['bundle_build_ms']:.0f}ms "
               f"| anchors {r.get('anchors', 0)} / walks {r['walks']} / fallbacks {r['fallbacks']}"
               f" / floor_rejects {r.get('floor_rejects', 0)} "
+              f"| with_steps {r.get('with_steps', 0)} (embed avg {r.get('embed_ms', 0):.0f}ms, off-path) "
               f"| waste {r['bundles_wasted']}/{r['bundles_built']}"
               f" ({r['bundles_wasted'] / max(r['bundles_built'], 1):.0%})")
         if ver_file.exists():
@@ -451,8 +488,13 @@ def cleanup() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--wipe-neo4j", action="store_true")
+    parser.add_argument("--wipe-markov", action="store_true",
+                        help="reset State/Scope only (keeps content, anchors, steps); "
+                             "required before a re-replay so prequentially learned "
+                             "test transitions from a prior round don't leak in")
     parser.add_argument("--ingest", choices=DATASETS)
     parser.add_argument("--wire", choices=DATASETS, help="backfill v5 state anchors")
+    parser.add_argument("--wire-steps", choices=DATASETS, help="backfill v7 step nodes")
     parser.add_argument("--build", choices=DATASETS)
     parser.add_argument("--latency", choices=DATASETS)
     parser.add_argument("--quality", choices=DATASETS)
@@ -464,10 +506,17 @@ def main() -> None:
     args = parser.parse_args()
     if args.wipe_neo4j:
         wipe_neo4j()
+    elif args.wipe_markov:
+        g = open_graph()
+        g.wipe_markov_layer()
+        g.close()
+        print("markov layer wiped (content, anchors, steps intact)")
     elif args.ingest:
         ingest(args.ingest)
     elif args.wire:
         wire(args.wire)
+    elif args.wire_steps:
+        wire_steps(args.wire_steps)
     elif args.build:
         build(args.build)
     elif args.latency:

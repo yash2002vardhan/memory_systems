@@ -108,6 +108,25 @@ class UnifiedGraph:
                   "SET ep.task_embedding = $emb",
                   ep=episode_name, g=group, emb=embedding)
 
+    def add_step(self, episode_name: str, group: str, index: int,
+                 text: str, embedding: list[float]) -> None:
+        """v7: store one resolution step as its own retrievable unit.
+
+        (:Episodic)-[:HAS_STEP]->(:Step {index, text, embedding}) — sub-episode
+        granularity, so retrieval can return the specific past step that matches
+        what the agent is doing now instead of the whole-issue blob. Idempotent
+        (MERGE on episode+group+index)."""
+        with self.driver.session() as s:
+            s.run(
+                """
+                MATCH (ep:Episodic {name: $ep, group_id: $g})
+                MERGE (st:Step {episode: $ep, group_id: $g, index: $i})
+                SET st.text = $text, st.embedding = $emb
+                MERGE (ep)-[:HAS_STEP]->(st)
+                """,
+                ep=episode_name, g=group, i=index, text=text, emb=embedding,
+            )
+
     def wipe_markov_layer(self) -> None:
         with self.driver.session() as s:
             s.run("MATCH (n:State) DETACH DELETE n")
@@ -237,18 +256,49 @@ class GraphWalkFacts:
         self.group = ""
         self.issue = ""
         self.issue_vec: list[float] | None = None
+        # v7: rolling step vector — tracks what the agent is doing NOW, where
+        # issue_vec is frozen at session start. issue_vec keeps the v6 floor's
+        # calibration (issue-vs-issue, same embedding type); step_vec ranks
+        # steps within passing episodes (step-text-vs-step-text, type-matched).
+        self.step_vec: list[float] | None = None
+        self._embed_memo: dict[str, list[float]] = {}
         self.now = 0.0
         self.build_ms: list[float] = []
-        self.stats = {"anchors": 0, "walks": 0, "fallbacks": 0, "floor_rejects": 0}
+        self.embed_ms: list[float] = []
+        self.stats = {"anchors": 0, "walks": 0, "fallbacks": 0,
+                      "floor_rejects": 0, "with_steps": 0}
 
     def set_context(self, group: str, issue: str, now: float) -> None:
         self.group, self.issue, self.now = group, issue, now
         # v6: embed the current task ONCE per session, off the critical path.
         self.issue_vec = list(self.linker.embedder(issue[:500])) if issue.strip() else None
+        self.step_vec = None  # new trajectory: no step signal yet
+
+    def update_task(self, step_text: str) -> None:
+        """v7: refresh the rolling step vector from the agent's latest output.
+
+        Called once per handoff during prefetch — off the critical path (on a
+        miss, the cold build reuses the vector computed at the previous step).
+        """
+        text = " ".join(step_text.split())[:400]
+        if not text:
+            return
+        if text in self._embed_memo:
+            self.step_vec = self._embed_memo[text]
+            return
+        t0 = perf_counter()
+        self.step_vec = list(self.linker.embedder(text))
+        self.embed_ms.append((perf_counter() - t0) * 1000)
+        if len(self._embed_memo) < 2000:
+            self._embed_memo[text] = self.step_vec
 
     def _anchor_facts(self, state: str) -> tuple[list[str], float]:
-        """v6 bridge: facts from episodes ranked by similarity to the CURRENT
-        task (recency as tiebreaker). Returns (facts, top_similarity)."""
+        """v6/v7 bridge: episodes ranked by issue similarity (the calibrated
+        floor signal), then the most step_vec-similar STEPS within the passing
+        episodes become the bundle's primary content. Whole-episode text is
+        only used when a graph has no Step nodes (pre-v7 ingest).
+        Returns (facts, top_episode_similarity)."""
+        svec = self.step_vec or self.issue_vec
         with self.graph.driver.session() as s:
             rows = s.run(
                 """
@@ -259,16 +309,30 @@ class GraphWalkFacts:
                     THEN vector.similarity.cosine(ep.task_embedding, $vec)
                     ELSE 0.0 END) AS sim
                 ORDER BY sim DESC, o.last_seen DESC LIMIT 3
+                OPTIONAL MATCH (ep)-[:HAS_STEP]->(st:Step)
+                WITH ep, sim, st, (CASE
+                    WHEN st IS NOT NULL AND $svec IS NOT NULL AND st.embedding IS NOT NULL
+                    THEN vector.similarity.cosine(st.embedding, $svec)
+                    ELSE -1.0 END) AS ssim
+                ORDER BY ssim DESC
+                WITH ep, sim, collect({text: st.text, ssim: ssim}) AS steps
                 OPTIONAL MATCH (ep)-[:MENTIONS]->(:Entity)-[r:RELATES_TO]-(:Entity)
                 WHERE r.group_id = $g AND r.fact IS NOT NULL
-                WITH ep, sim, collect(DISTINCT r.fact)[..$k] AS facts
-                RETURN ep.content AS content, sim, facts ORDER BY sim DESC
+                WITH ep, sim, steps, collect(DISTINCT r.fact)[..$k] AS facts
+                RETURN ep.content AS content, sim, steps, facts ORDER BY sim DESC
                 """,
-                state=state, g=self.group, vec=self.issue_vec, k=self.max_facts,
+                state=state, g=self.group, vec=self.issue_vec, svec=svec,
+                k=self.max_facts,
             ).data()
-        facts: list[str] = []
+        # v7: globally rank steps across the passing episodes; the 3 most
+        # step-similar past steps are the bundle's most specific content
+        candidate_steps = [st for row in rows for st in row["steps"]
+                           if st["text"] and st["ssim"] >= 0]
+        candidate_steps.sort(key=lambda st: -st["ssim"])
+        facts: list[str] = ["past step: " + " ".join(st["text"].split())[:250]
+                            for st in candidate_steps[:3]]
         for row in rows:
-            if row["content"]:
+            if not facts and row["content"]:  # pre-v7 graph: episode blob fallback
                 facts.append("episode: " + " ".join(row["content"].split())[:300])
             facts.extend(row["facts"] or [])
         top_sim = rows[0]["sim"] if rows else 0.0
@@ -283,6 +347,8 @@ class GraphWalkFacts:
         relevant = self.issue_vec is None or top_sim >= self.min_similarity
         if len(facts) >= self.min_facts and relevant:
             self.stats["anchors"] += 1
+            if any(f.startswith("past step:") for f in facts):
+                self.stats["with_steps"] += 1
             self.build_ms.append((perf_counter() - t0) * 1000)
             return facts
         if len(facts) >= self.min_facts:
