@@ -79,6 +79,35 @@ class UnifiedGraph:
             s.run("MERGE (sc:Scope {name: $n}) SET sc.sessions = $c",
                   n=scope, c=self.session_counts[scope])
 
+    def wire_anchor(self, state: str, episode_name: str, group: str, now: float) -> None:
+        """v5: record at WRITE time that this state occurred in this episode.
+
+        Creates the bridge by observation instead of name-matching:
+        (:StateAnchor)-[:OCCURRED_IN]->(:Episodic). Costs no LLM calls; the
+        state sequence is already known when the episode is ingested.
+        """
+        with self.driver.session() as s:
+            s.run(
+                """
+                MERGE (a:StateAnchor {name: $state, group_id: $g})
+                WITH a MATCH (ep:Episodic {name: $ep, group_id: $g})
+                MERGE (a)-[o:OCCURRED_IN]->(ep)
+                ON CREATE SET o.count = 1, o.last_seen = $now
+                ON MATCH SET o.count = o.count + 1, o.last_seen = $now
+                """,
+                state=state, ep=episode_name, g=group, now=now,
+            )
+
+    def set_episode_task_embedding(self, episode_name: str, group: str,
+                                   embedding: list[float]) -> None:
+        """v6: store the issue/task embedding on an episode so anchor retrieval
+        can rank episodes by similarity to the CURRENT task, not just recency.
+        Done once per episode at ingest; no extra cost at query time."""
+        with self.driver.session() as s:
+            s.run("MATCH (ep:Episodic {name: $ep, group_id: $g}) "
+                  "SET ep.task_embedding = $emb",
+                  ep=episode_name, g=group, emb=embedding)
+
     def wipe_markov_layer(self) -> None:
         with self.driver.session() as s:
             s.run("MATCH (n:State) DETACH DELETE n")
@@ -192,24 +221,74 @@ class GraphWalkFacts:
     """
 
     def __init__(self, graph: UnifiedGraph, linker: StateLinker,
-                 graphiti=None, min_facts: int = 2, max_facts: int = 8):
+                 graphiti=None, min_facts: int = 2, max_facts: int = 8,
+                 min_similarity: float = 0.68):
         self.graph = graph
         self.linker = linker
         self.graphiti = graphiti  # optional fallback client
         self.min_facts = min_facts
         self.max_facts = max_facts
+        # v6 relevance floor, in Neo4j's NORMALIZED cosine space (= (raw+1)/2,
+        # so [0,1] not [-1,1]). Calibration: genuinely-related precedent ~0.80,
+        # unrelated ~0.58-0.60; 0.68 sits in the gap. Only serve anchor content
+        # when its best episode clears this; else fall through to semantic
+        # search. Asserted, not swept — reported via floor_rejects.
+        self.min_similarity = min_similarity
         self.group = ""
         self.issue = ""
+        self.issue_vec: list[float] | None = None
         self.now = 0.0
         self.build_ms: list[float] = []
-        self.stats = {"walks": 0, "fallbacks": 0}
+        self.stats = {"anchors": 0, "walks": 0, "fallbacks": 0, "floor_rejects": 0}
 
     def set_context(self, group: str, issue: str, now: float) -> None:
         self.group, self.issue, self.now = group, issue, now
+        # v6: embed the current task ONCE per session, off the critical path.
+        self.issue_vec = list(self.linker.embedder(issue[:500])) if issue.strip() else None
+
+    def _anchor_facts(self, state: str) -> tuple[list[str], float]:
+        """v6 bridge: facts from episodes ranked by similarity to the CURRENT
+        task (recency as tiebreaker). Returns (facts, top_similarity)."""
+        with self.graph.driver.session() as s:
+            rows = s.run(
+                """
+                MATCH (a:StateAnchor {name: $state, group_id: $g})
+                      -[o:OCCURRED_IN]->(ep:Episodic)
+                WITH ep, o, (CASE
+                    WHEN $vec IS NOT NULL AND ep.task_embedding IS NOT NULL
+                    THEN vector.similarity.cosine(ep.task_embedding, $vec)
+                    ELSE 0.0 END) AS sim
+                ORDER BY sim DESC, o.last_seen DESC LIMIT 3
+                OPTIONAL MATCH (ep)-[:MENTIONS]->(:Entity)-[r:RELATES_TO]-(:Entity)
+                WHERE r.group_id = $g AND r.fact IS NOT NULL
+                WITH ep, sim, collect(DISTINCT r.fact)[..$k] AS facts
+                RETURN ep.content AS content, sim, facts ORDER BY sim DESC
+                """,
+                state=state, g=self.group, vec=self.issue_vec, k=self.max_facts,
+            ).data()
+        facts: list[str] = []
+        for row in rows:
+            if row["content"]:
+                facts.append("episode: " + " ".join(row["content"].split())[:300])
+            facts.extend(row["facts"] or [])
+        top_sim = rows[0]["sim"] if rows else 0.0
+        return list(dict.fromkeys(facts))[: self.max_facts], top_sim
 
     def __call__(self, state: str) -> list[str]:
         t0 = perf_counter()
-        facts: list[str] = []
+        # bridge 1 (v6): state anchors, task-similarity ranked + relevance floor.
+        # If the best anchored episode isn't actually on-topic, don't inject it —
+        # fall through to semantic retrieval rather than confident-but-irrelevant.
+        facts, top_sim = self._anchor_facts(state)
+        relevant = self.issue_vec is None or top_sim >= self.min_similarity
+        if len(facts) >= self.min_facts and relevant:
+            self.stats["anchors"] += 1
+            self.build_ms.append((perf_counter() - t0) * 1000)
+            return facts
+        if len(facts) >= self.min_facts:
+            self.stats["floor_rejects"] += 1  # anchor existed but off-topic
+        facts = []
+        # bridge 2 (v4): name-similarity links — works for topic states
         for link in self.linker.links(state, self.group, self.now):
             if link.get("summary"):
                 facts.append(f"{link['name']}: {link['summary']}")

@@ -147,6 +147,9 @@ def ingest(ds: str, max_episodes: int = 60) -> None:
     print(f"[{ds}] graphiti: {len(chosen)} episodes to ingest "
           f"({done} already stored); supermemory: {len(train)} docs")
 
+    anchor_graph = open_graph()
+    anchor_embedder = OpenAIEmbedder()
+
     async def graphiti_run():
         g = make_graphiti()
         await g.build_indices_and_constraints()
@@ -159,11 +162,21 @@ def ingest(ds: str, max_episodes: int = 60) -> None:
                 source_description=f"{ds} trajectory",
                 reference_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
                 group_id=graph_group(ds, t["repo"]))
+            # v5: wire state anchors at write time — the trajectory's states
+            # are known NOW, so the bridge is recorded, not guessed later
+            grp = graph_group(ds, t["repo"])
+            for state in dict.fromkeys(t["states"]):
+                anchor_graph.wire_anchor(state, f"{ds}-{i}", grp, now=EPOCH_TS + i)
+            # v6: store this episode's task embedding for similarity ranking
+            if t["issue"].strip():
+                anchor_graph.set_episode_task_embedding(
+                    f"{ds}-{i}", grp, list(anchor_embedder(t["issue"][:500])))
             if (i + 1) % 10 == 0:
                 print(f"  graphiti {i + 1}")
         await g.close()
 
     asyncio.get_event_loop().run_until_complete(graphiti_run())
+    anchor_graph.close()
     uploaded = 0
     for t in train:
         if not t["issue"]:
@@ -177,6 +190,25 @@ def ingest(ds: str, max_episodes: int = 60) -> None:
         except RuntimeError as e:
             print(f"  SM skipped: {e}")
     print(f"[{ds}] ingest done ({uploaded} SM docs)")
+
+
+def wire(ds: str, max_episodes: int = 60) -> None:
+    """Backfill v5 anchors for already-ingested episodes (idempotent)."""
+    train, test = load_dataset(ds)
+    test_repos = {t["repo"] for t in test[:15]}
+    chosen = [t for t in train if t["repo"] in test_repos][:max_episodes]
+    graph = open_graph()
+    wired = 0
+    for i, t in enumerate(chosen):
+        for state in dict.fromkeys(t["states"]):
+            graph.wire_anchor(state, f"{ds}-{i}", graph_group(ds, t["repo"]),
+                              now=EPOCH_TS + i)
+            wired += 1
+    with graph.driver.session() as s:
+        anchors = s.run("MATCH (a:StateAnchor) WHERE a.group_id STARTS WITH $p "
+                        "RETURN count(a) AS c", p=f"{ds}-").single()["c"]
+    graph.close()
+    print(f"[{ds}] wired {wired} anchor edges; {anchors} anchor nodes")
 
 
 def build(ds: str) -> None:
@@ -288,7 +320,9 @@ def replay(ds: str, max_handoffs: int, collect_samples: int = 0):
         "bundles_built": prefetcher.stats.prefetched_bundles,
         "bundles_wasted": prefetcher.stats.wasted_bundles,
         "bundle_build_ms": statistics.mean(walker.build_ms) if walker.build_ms else 0,
+        "anchors": walker.stats.get("anchors", 0),
         "walks": walker.stats["walks"], "fallbacks": walker.stats["fallbacks"],
+        "floor_rejects": walker.stats.get("floor_rejects", 0),
     }
     graph.close()
     return result, samples
@@ -375,7 +409,8 @@ def report() -> None:
         print(f"{'total blocking':<28}{r['sm_total_s']:>12.2f}s{r['kg_total_s']:>10.4f}s")
         print(f"{'avg tokens injected':<28}{r['sm_tokens']:>14.0f}{r['kg_tokens']:>12.0f}")
         print(f"hit rate {r['hit_rate']:.1%} | bundle build avg {r['bundle_build_ms']:.0f}ms "
-              f"| walks {r['walks']} / fallbacks {r['fallbacks']} "
+              f"| anchors {r.get('anchors', 0)} / walks {r['walks']} / fallbacks {r['fallbacks']}"
+              f" / floor_rejects {r.get('floor_rejects', 0)} "
               f"| waste {r['bundles_wasted']}/{r['bundles_built']}"
               f" ({r['bundles_wasted'] / max(r['bundles_built'], 1):.0%})")
         if ver_file.exists():
@@ -417,6 +452,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--wipe-neo4j", action="store_true")
     parser.add_argument("--ingest", choices=DATASETS)
+    parser.add_argument("--wire", choices=DATASETS, help="backfill v5 state anchors")
     parser.add_argument("--build", choices=DATASETS)
     parser.add_argument("--latency", choices=DATASETS)
     parser.add_argument("--quality", choices=DATASETS)
@@ -430,6 +466,8 @@ def main() -> None:
         wipe_neo4j()
     elif args.ingest:
         ingest(args.ingest)
+    elif args.wire:
+        wire(args.wire)
     elif args.build:
         build(args.build)
     elif args.latency:
