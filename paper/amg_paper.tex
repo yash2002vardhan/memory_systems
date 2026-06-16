@@ -1,0 +1,410 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+
+\title{Anticipatory Memory for Multi-Agent Workflows:\\
+Predictive Context Prefetch over a Knowledge Graph (AMG)}
+\author{Yashvardhan Goel \\ \texttt{yashvardhan090202@gmail.com}}
+\date{June 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Most production memory systems for LLM agents---Zep, Mem0, Supermemory---are \emph{reactive}: retrieval begins when a query arrives, placing a blocking round-trip on the critical path of every agent handoff. We present and evaluate an \emph{anticipatory} memory layer (\textsc{amg}) in which knowledge-graph nodes double as workflow states: transition edges, learned by counting observed session sequences, predict the next state, and context for the predicted states is prefetched \emph{before} the next message arrives. On 1{,}677 held-out transitions from real SWE-agent trajectories, the transition layer predicts the next state with 81.1\% top-1 / 97.9\% top-3 accuracy, serving 93.3\% of agent handoffs from a prefetch cache. Measured live against a production memory API (Supermemory), reactive retrieval costs 0.9--1.6\,s per handoff; anticipatory hits cost effectively zero, a ${\sim}15\times$ expected critical-path reduction at full miss pricing. A blind LLM-judged quality evaluation shows the layer is complementary to---not a replacement for---a strong content backend: with naive graph-statistics bundles the system loses to Supermemory on context usefulness (1.68 vs.\ 3.17 of 10), but layered over an open-source temporal knowledge graph (Graphiti) it wins 36--4 (4.60 vs.\ 2.45). A live end-to-end multi-agent pipeline experiment maps the approach's operating envelope: hit rate reaches 93\% when states derive from structured signals (tool calls), but plateaus at 25\% when states must be inferred from free agent prose under limited workflow history, regardless of extractor sophistication. A cross-framework evaluation on OpenHands trajectories---an agent framework, generating model, and repository population the system was never tuned on---shows the layer generalizes with \emph{zero code changes}: raw tool names as states yield 90.4\% top-1 prediction and a 92.7\% live hit rate, while blind-judged content quality reaches parity with the production API at ${\sim}27\%$ more usefulness per token. Finally, four unified-graph iterations connect the transition layer to the content graph---state--entity \emph{linking} (v4), write-time \emph{anchoring} (v5), task-similarity-ranked anchoring with a relevance floor (v6), and \emph{step-granularity} retrieval with a rolling task vector (v7)---under a dual-judge protocol. These decompose retrieval quality into three orthogonal factors: bridge \emph{reliability} (v4 had relevance but its name-similarity bridge usually failed to exist), content \emph{relevance} (v5's reliable anchors ranked blindly by recency, collapsing quality on low-self-similarity data even while winning on workflow-similar data), and content \emph{granularity} (whole-issue episodes under-specify an agent's next step). Composing them lifts \textsc{amg} monotonically: v6 recovers v5's collapse to parity, and v7---evaluated on v6's exact content graph, isolating granularity---produces the study's strongest workflow-similar verdict (6.08/6.83 vs.\ 2.38/3.12 mean usefulness, 38--2 under both judges) and carries the hard real-repository workload to at-or-above the production API on both judges, at unchanged served latency. A final iteration (v8) re-opens the timing layer itself: an offline breadth-policy sweep---validated by a live run it predicted exactly---shows that prefetch hit rate and speculative waste trade monotonically along a policy frontier with no dominant point; sizing prefetch breadth by transition-distribution entropy lifts live hit rates to 91.3\%/92.7\%, the largest prediction-layer gain since the unified graph's first round, at five points more speculative waste. We conclude that anticipation is a backend-agnostic timing layer whose accuracy is governed by state-extraction consistency and workflow-history depth, and we derive a concrete design rule for agent frameworks: \emph{agents should emit structured state}.
+\end{abstract}
+
+\section{Introduction}
+
+Multi-agent LLM pipelines pay a memory tax at every handoff. When agent $i$ completes and agent $i{+}1$ begins, the orchestrator typically performs a retrieval round-trip---embedding the query, searching a vector or graph store, assembling context---while the pipeline blocks. A ten-agent pipeline with three retrieval cycles per agent incurs thirty blocking round-trips; at the 0.9--1.6\,s per query we measure against a production memory API (\S\ref{sec:latency}), retrieval alone can add tens of seconds of dead time per task.
+
+Most deployed memory systems are \emph{reactive}: the query triggers retrieval. This paper evaluates a complementary \emph{push} model:
+
+\begin{quote}
+\textbf{Premise.} If knowledge-graph nodes are treated as workflow states and transition probabilities are learned from observed session sequences, then context for likely next states can be prefetched during upstream agent execution, (a)~removing retrieval from the handoff critical path (latency), and (b)~bounding and sharpening injected context (token management).
+\end{quote}
+
+The architectural property that makes this cheap is that a knowledge graph already solves the two hard problems of applying sequential prediction to conversation: \emph{state definition} (entity extraction produces nodes) and \emph{state normalization} (entity resolution merges paraphrases). Transition probabilities then emerge from counting---no training, no GPU.
+
+We report a complete experimental arc: prediction accuracy on real human and agent workloads (\S\ref{sec:prediction}), live latency and token measurements against Supermemory (\S\ref{sec:latency}), a blind quality evaluation that produced an instructive negative result and its resolution (\S\ref{sec:quality}), a live end-to-end multi-agent pipeline that maps where the approach works and where it does not (\S\ref{sec:e2e}), a cross-framework generalization study (\S\ref{sec:generalization}), four unified-graph retrieval iterations that decompose retrieval quality into bridge reliability, content relevance, and content granularity (\S\ref{sec:unified}), and an offline prefetch-breadth sweep whose chosen policy lifts live hit rates to 91--93\% (\S\ref{sec:breadth}).
+
+\section{Related Work}
+
+\textbf{Zep / Graphiti}~\cite{zep} build a temporal knowledge graph over conversations with LLM-based entity extraction and hybrid retrieval; retrieval is query-triggered. \textbf{Mem0}~\cite{mem0} maintains consolidated memories with LLM write/update operations; retrieval is query-triggered. \textbf{Supermemory}~\cite{supermemory} is a hosted memory API with multi-modal ingestion, hybrid search and reranking, reporting sub-second retrieval and strong recall on conversational-memory benchmarks; retrieval is query-triggered. \textbf{MemGPT}~\cite{memgpt} manages a memory hierarchy via agent-controlled paging---agent-initiated, but still pull-based. \textbf{GraphRAG}~\cite{graphrag} popularized entity-centric KG construction for retrieval. These systems focus on content extraction and query-triggered retrieval; \textsc{amg} adds a complementary anticipatory prefetch layer that sits \emph{on top of} such a content backend rather than competing with its content pipeline (\S\ref{sec:quality}).
+
+\section{System Design}
+\label{sec:design}
+
+\subsection{One graph, two edge types}
+Nodes are entities/states (e.g.\ \texttt{migration\_conflict}, \texttt{test\_execution}). \emph{Semantic edges} encode what is true (\texttt{migration\_conflict --resolved\_by--> fake\_flag}). \emph{Transition edges} encode what tends to follow, as decayed observation counts per scope (one scope per user/project plus a global scope).
+
+\subsection{Transition learning}
+A session's per-message primary states are consecutive-deduplicated; each adjacent pair increments a transition edge in the personal and global scopes. Counts decay as $c_{\text{eff}} = c \cdot e^{-\lambda_d \, \Delta t_{\text{days}}}$. Cold start blends personal and global distributions:
+\begin{equation}
+P(t \mid s, u) \;=\; \lambda\, P_u(t \mid s) + (1-\lambda)\, P_G(t \mid s), \qquad \lambda = \min\!\bigl(1, \, n_u / 20\bigr),
+\end{equation}
+where $n_u$ is the user's session count. Probabilities are computed on read by normalizing decayed counts; there are no trained parameters.
+
+\subsection{Forward simulation and prefetch}
+On each state activation, a forward walk returns the top-$k$ next states (optionally depth-2 with path-product probabilities). A prefetch coordinator builds a context bundle per predicted state within a token budget allocated proportional to probability, and parks bundles in a cache. When the next message arrives, its state is resolved: a cache hit delivers context with zero blocking retrieval; a miss falls back to a reactive fetch. A confidence gate (only act when $\max_t P(t\mid s) \ge 0.4$) limits context poisoning by wrong predictions. Bundle \emph{content} is supplied by a pluggable backend (\texttt{fact\_source}); we evaluate both naive graph-statistics bundles and a Graphiti/Neo4j semantic backend.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\textbf{Datasets.} (D1)~\emph{Personal coding sessions}: 53 Claude Code session transcripts (1{,}736 user messages, 11 projects) from one developer. States derive from user-message text plus per-turn dominant assistant \emph{tool activity} (edit/read/test/git/\ldots), which raised usable state-sequence length from 2.1 to 33.8 states/session. (D2)~\emph{Public agent trajectories}: 300 trajectories from SWE-smith (SWE-agent + Claude~3.7 solving GitHub issues)~\cite{swesmith}; states derive from tool calls plus a topic state extracted from the issue. The topic ontology is \emph{induced from the training split only} (document-frequency mining with boilerplate ceilings; 12 problem-category nodes; 84\% issue coverage)---no hand-written ontology is used for D2.
+
+\textbf{Protocol.} Chronological 70/30 split; \emph{prequential} evaluation on the test split (every transition is predicted before it is learned). Each project/repo acts as a personal scope, exercising the cold-start blend. Baselines: \emph{random} (analytic $k/|S|$), \emph{uncond} (most frequent successor states, ignoring source), \emph{previous} (return to previous state).
+
+\section{Experiment 1: Next-State Prediction}
+\label{sec:prediction}
+
+\begin{table}[h]
+\centering
+\caption{Prequential next-state prediction on held-out transitions.}
+\label{tab:prediction}
+\begin{tabular}{l cc cc}
+\toprule
+& \multicolumn{2}{c}{D1: human sessions (464 tr.)} & \multicolumn{2}{c}{D2: agent trajectories (1{,}677 tr.)} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+Method & Top-1 & Top-3 & Top-1 & Top-3 \\
+\midrule
+\textsc{amg} (ours) & \textbf{37.5\%} & \textbf{66.2\%} & \textbf{81.1\%} & \textbf{97.9\%} \\
+Most-frequent successor & 30.2\% & 61.9\% & 41.4\% & 88.6\% \\
+Previous-state & 31.7\% & --- & 63.3\% & --- \\
+Random & 2.1\% & 6.4\% & 5.3\% & 15.8\% \\
+\midrule
+Gate fired ($p\ge0.4$) & \multicolumn{2}{c}{39.0\% of steps} & \multicolumn{2}{c}{98.4\% of steps} \\
+Hit rate when fired (top-3) & \multicolumn{2}{c}{85.6\%} & \multicolumn{2}{c}{97.9\%} \\
+\textbf{Served from cache (overall)} & \multicolumn{2}{c}{\textbf{33.4\%}} & \multicolumn{2}{c}{\textbf{96.4\%}} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=9pt, width=0.92\textwidth, height=6cm,
+    ylabel={Top-3 accuracy (\%)}, ymin=0, ymax=105,
+    symbolic x coords={Random, Most-frequent, AMG ours},
+    xtick=data, legend pos=north west, ymajorgrids,
+    enlarge x limits=0.25, legend style={font=\small},
+    nodes near coords, every node near coord/.append style={font=\footnotesize},
+]
+\addplot coordinates {(Random, 6.4) (Most-frequent, 61.9) (AMG ours, 66.2)};
+\addplot coordinates {(Random, 15.8) (Most-frequent, 88.6) (AMG ours, 97.9)};
+\legend{D1: human sessions, D2: agent trajectories}
+\end{axis}
+\end{tikzpicture}
+\caption{Top-3 next-state prediction. Agent workflows (D2) are far more sequentially structured than human sessions (D1)---precisely the multi-agent setting the approach targets. The transition layer's largest margin over the unconditional baseline is on top-1 (81.1\% vs.\ 41.4\% on D2), i.e.\ source-conditioning carries real signal.}
+\label{fig:prediction}
+\end{figure}
+
+Two findings. First, real workflows contain exploitable sequential structure, and dramatically more so for agents than for humans: 96.4\% of agent handoffs versus 33.4\% of human-session handoffs can be served from a prefetch cache. Second, the system knows when it knows: when the confidence gate fires, top-3 precision is 85.6--97.9\%, which is what makes prefetching safe to act on.
+
+\section{Experiment 2: Live Latency and Tokens vs.\ Supermemory}
+\label{sec:latency}
+
+We replayed held-out sessions against (a)~Supermemory's production API (\texttt{/v3/documents} ingestion of training data, blocking \texttt{/v4/search} per handoff) and (b)~\textsc{amg}'s prefetch cache, with identical train/test splits.
+
+\begin{table}[h]
+\centering
+\caption{Live head-to-head per handoff. SM = Supermemory (hosted, reactive); amg = anticipatory, in-process. D1: 200 user-message handoffs; D2: 150 agent-step handoffs.}
+\label{tab:latency}
+\begin{tabular}{l rr rr}
+\toprule
+& \multicolumn{2}{c}{D1: human sessions} & \multicolumn{2}{c}{D2: agent trajectories} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ & SM & amg & SM & amg \\
+\midrule
+Avg latency / handoff & 1245.6\,ms & 0.048\,ms & 1168.8\,ms & 0.016\,ms \\
+p50 latency & 962.3\,ms & 0.051\,ms & 920.2\,ms & 0.014\,ms \\
+p95 latency & 2697.5\,ms & 0.104\,ms & 2557.7\,ms & 0.033\,ms \\
+Total blocking & 249.1\,s & 0.010\,s & 175.3\,s & 0.002\,s \\
+Avg tokens injected & 88 & 155 & 111 & 130 \\
+Prefetch hit rate & --- & 47.5\% & --- & \textbf{93.3\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=14pt, width=0.8\textwidth, height=6cm,
+    ylabel={Expected blocking per handoff (ms)},
+    symbolic x coords={Reactive measured SM, Anticipatory at 47.5\% hits, Anticipatory at 93.3\% hits},
+    xtick=data, x tick label style={font=\small, text width=3.4cm, align=center},
+    ymin=0, ymajorgrids, nodes near coords,
+    enlarge x limits=0.25,
+]
+\addplot coordinates {(Reactive measured SM, 1207) (Anticipatory at 47.5\% hits, 634) (Anticipatory at 93.3\% hits, 81)};
+\end{axis}
+\end{tikzpicture}
+\caption{Backend-independent framing: expected blocking equals $(1-\text{hit rate}) \times L$ for any reactive backend latency $L$ (here $L \approx 1207$\,ms, the mean of the two measured Supermemory runs). At the agent-trajectory hit rate, anticipation removes ${\sim}93\%$ of expected blocking---a ${\sim}15\times$ reduction even charging misses at the full measured price.}
+\label{fig:blocking}
+\end{figure}
+
+\textbf{Honest framing.} The raw latency ratio overstates the win: Supermemory's figures include network RTT while \textsc{amg} ran in-process, and a self-hosted reactive store would narrow the absolute gap. The durable, backend-independent claim is the hit rate (Fig.~\ref{fig:blocking}): on $h$ of handoffs, retrieval is removed from the critical path entirely, so expected blocking is $(1-h) \cdot L$ for \emph{any} reactive backend latency $L$.
+
+\textbf{Tokens.} Quantitatively a tie (and slightly against us): Supermemory injects fewer raw tokens. The token claim is \emph{not} confirmed as an injection-volume win; it resolves qualitatively in \S\ref{sec:quality}. Speculative waste is real: 61--93\% of prefetched bundles were never consumed; with a paid backend this is a tunable cost (top-$k$ vs.\ hit rate).
+
+\section{Experiment 3: Blind Context-Quality Evaluation}
+\label{sec:quality}
+
+Token \emph{counts} ignore token \emph{value}. At 40 held-out agent handoffs we captured both systems' contexts plus ground truth (the agent's actual next steps), and a blind LLM judge (contexts labeled A/B, order randomized, no system names) scored each 0--10 for usefulness toward the actual next step.
+
+\begin{table}[h]
+\centering
+\caption{Blind-judged context quality (40 handoffs per round). v1 = \textsc{amg} with graph-statistics bundles; v2 = \textsc{amg} with Graphiti/Neo4j content backend under the same prediction layer.}
+\label{tab:quality}
+\begin{tabular}{l rr rr}
+\toprule
+& \multicolumn{2}{c}{Round 1} & \multicolumn{2}{c}{Round 2} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & SM & amg v1 & SM & amg v2 \\
+\midrule
+Mean usefulness (0--10) & \textbf{3.17} & 1.68 & 2.45 & \textbf{4.60} \\
+Head-to-head wins & \textbf{22} & 17 & 4 & \textbf{36} \\
+Avg tokens / context & 100 & 143 & 100 & 161 \\
+Usefulness / 100 tokens & \textbf{3.18} & 1.17 & 2.45 & \textbf{2.86} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=14pt, width=0.75\textwidth, height=6cm,
+    ylabel={Mean usefulness (0--10)}, ymin=0, ymax=6,
+    symbolic x coords={AMG v1: graph stats, Supermemory, AMG v2: +Graphiti},
+    xtick=data, x tick label style={font=\small, text width=3.0cm, align=center},
+    ymajorgrids, nodes near coords, enlarge x limits=0.25,
+]
+\addplot coordinates {(AMG v1: graph stats, 1.68) (Supermemory, 2.81) (AMG v2: +Graphiti, 4.60)};
+\end{axis}
+\end{tikzpicture}
+\caption{Blind-judged context usefulness (Supermemory shown as the mean of its two rounds, 3.17 and 2.45). The prediction layer is identical in v1 and v2; only the bundle \emph{content} source changes. Timing (ours) $\times$ content (a real KG) beats reactive retrieval on both speed and quality.}
+\label{fig:quality}
+\end{figure}
+
+\textbf{The negative result and its resolution.} v1 lost: judges consistently noted that bundles ``correctly predict the next activity but provide only statistical metadata.'' The prediction layer was never the problem (it placed context for the right states 87.5--93.3\% of the time); the \emph{content at the nodes} was thin. Swapping the bundle source for Graphiti hybrid search (LLM-extracted entities and relationship facts in Neo4j; queries scoped to the repo and phrased per \emph{predicted} state) reversed the verdict to 36--4 while the hit rate held at 87.5\%. Graphiti bundle construction costs ${\sim}424$\,ms (p95 779\,ms), but on hits this work happens off the critical path---which is the entire point. Attribution matters: the content win is borrowed from an open-source KG; the contribution here is the timing layer that decides \emph{when} and \emph{for what} to query it.
+
+\section{Experiment 4: Live End-to-End Multi-Agent Pipeline}
+\label{sec:e2e}
+
+Finally we ran the full loop live: 4 held-out issues, each processed by a real pipeline (Planner $\rightarrow$ Investigator $\rightarrow$ Fixer $\rightarrow$ Verifier; live \texttt{claude} haiku calls), with retrieval from both backends in reactive and anticipatory arms. The transition model was bootstrapped by first running the pipeline on training issues. Pipeline state is \emph{stage-qualified}, $(\text{stage}, \text{topic})$---a design forced by an early failure: with topic-only states, consecutive deduplication erases the persistence transitions that dominate fixed pipelines, making them unlearnable.
+
+\begin{table}[h]
+\centering
+\caption{Live four-cell pipeline experiment (4 tasks $\times$ 4 agents; 12 handoffs per cell; 22 bootstrap runs; hybrid LLM state extractor). ``Blocked'' is time blocked on retrieval, the controlled metric; wall-clock is dominated by LLM-agent variance.}
+\label{tab:e2e}
+\begin{tabular}{ll rrr}
+\toprule
+Backend & Arm & Wall & Blocked & Hit rate \\
+\midrule
+Graphiti & reactive & 194.5\,s & 6.99\,s & --- \\
+Graphiti & anticipatory & 262.4\,s & 6.85\,s & 4/12 \\
+Supermemory & reactive & 220.7\,s & 18.84\,s & --- \\
+Supermemory & anticipatory & 173.0\,s & 21.79\,s & 2/12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=14pt, width=0.85\textwidth, height=6cm,
+    ylabel={Prefetch hit rate (\%)}, ymin=0, ymax=105,
+    symbolic x coords={Live prose -- 6 boots, Live prose -- 22 boots, Human sessions replay, Agent trajectories replay},
+    xtick=data, x tick label style={font=\small, text width=2.6cm, align=center},
+    ymajorgrids, nodes near coords, enlarge x limits=0.15,
+]
+\addplot coordinates {(Live prose -- 6 boots, 4) (Live prose -- 22 boots, 25) (Human sessions replay, 47.5) (Agent trajectories replay, 93.3)};
+\end{axis}
+\end{tikzpicture}
+\caption{The operating envelope. Hit rate is governed by state-extraction consistency and workflow-history depth: structured states with deep history (right) vs.\ free-prose states with shallow history (left).}
+\label{fig:envelope}
+\end{figure}
+
+\textbf{Findings.} (1)~The mechanism works end-to-end: predictions fired during live agent execution, prefetch threads overlapped real LLM calls, and hits delivered context with zero blocking. (2)~The Supermemory latency result replicated a third time: reactive blocking $3.2\times$ Graphiti's ($\sim$1.6\,s vs.\ $\sim$0.5\,s per query). (3)~Hit rate plateaued at 25\%, far below replay levels, \emph{regardless of extractor}: a regex extractor over induced states gave 25\%; an LLM extractor with embedding-based state resolution---which provably normalizes paraphrases to a shared canon---gave 8\% at 6 bootstrap runs and 25\% at 22. The diagnosis is twofold: (a)~free agent prose is genuinely high-entropy at the topic level (a faithful extractor \emph{correctly} assigns different aspects to Planner/Investigator/Fixer outputs, diffusing the transition matrix), and (b)~22 pipeline runs supply ${\sim}1$ observation per transition pair against the ${\sim}5$--7 needed for probabilities to stabilize---a cold-start bound that production systems amortize across accumulated history but a from-scratch experiment must pay explicitly.
+
+\section{Experiment 5: Cross-Framework Generalization (OpenHands)}
+\label{sec:generalization}
+
+The agent-side evidence so far rests on one framework (SWE-agent) and one generating model. We therefore ran a final evaluation on (D3) 200 trajectories from SWE-Hero~\cite{swehero}: the \emph{OpenHands} framework, a different generating model (Qwen3-Coder), and large real repositories (pandas, numpy, aiohttp) rather than synthetic bugs. 140/60 chronological split; topic ontology induced from D3's training issues only; protocol otherwise identical to \S\ref{sec:prediction}--\S\ref{sec:quality}.
+
+\textbf{Does it adapt without code changes?} We compared two adaptation modes. \emph{Zero-config}: states are the raw tool names the agent invoked (\texttt{execute\_bash}, \texttt{str\_replace\_editor}, \ldots)---exactly what a generic SDK hook captures on \emph{any} framework, with no adapter written. \emph{Mapped}: the ${\sim}$10-line canonical adapter a shipped framework plugin would contain.
+
+\begin{table}[h]
+\centering
+\caption{Prediction on unseen-framework trajectories (D3), two adaptation modes.}
+\label{tab:openhands}
+\begin{tabular}{l rr}
+\toprule
+ & Zero-config & Mapped \\
+\midrule
+Eval transitions & 2{,}085 & 2{,}338 \\
+Distinct states & 17 & 19 \\
+\textsc{amg} top-1 & \textbf{90.4\%} & 61.4\% \\
+\textsc{amg} top-3 & \textbf{100.0\%} & 95.0\% \\
+Uncond.\ top-1 (baseline) & 44.8\% & 41.5\% \\
+Served from cache & \textbf{100.0\%} & 90.6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Zero-config not only works---it \emph{outperforms} the hand-written adapter on prediction, because raw tool names are coarser and hence easier to predict (the +45.6-point top-1 margin over the unconditional baseline shows source-conditioning carries the signal; the saturated top-3 partly reflects the small state space). The mapped mode trades hit rate for state \emph{granularity}---\texttt{test\_execution} is a sharper prefetch key than \texttt{execute\_bash}. Both modes work out of the box; the adapter is dashboard polish, not a requirement.
+
+\textbf{Live replication.} Over 150 live handoffs against Supermemory (same ingest-then-replay protocol as \S\ref{sec:latency}): their reactive search averaged 1{,}304.8\,ms (p95 3{,}019.7\,ms; 195.7\,s total blocking) versus a 92.7\% prefetch hit rate for \textsc{amg}---the fourth independent replication of both numbers. The raw token comparison also favored \textsc{amg} (156 vs.\ 316 per handoff): real-repo issues are long, and budget-capped bundles stay lean.
+
+\textbf{Quality on harder ground.} The blind-judge protocol of \S\ref{sec:quality} (round 3, Graphiti content layer loaded with D3 training issues) produced a statistical tie: mean usefulness 2.05 vs.\ 2.20, wins 17--18 with 5 ties, with \textsc{amg} ahead on usefulness per 100 tokens (0.85 vs.\ 0.67). Both absolute scores are far below round 2's (4.60/2.45), which is the instructive part: on ${\sim}$70-step trajectories in large real repositories, the agent's next step is hyper-specific (one function in one file), and \emph{issue-level} context---which is what both systems retrieve---rarely anticipates it. The Graphiti layer's quality advantage is therefore governed by \emph{workload self-similarity}: decisive (36--4) where past workflows resemble future ones, parity where they do not. Step-level context for agents in large codebases remains an open problem for every system evaluated here.
+
+\section{Experiment 6: One Graph --- From Bridge Reliability to Content Granularity (v4--v7)}
+\label{sec:unified}
+
+The preceding systems kept two stores: an in-memory transition graph and the Graphiti KG, bridged at prefetch time by a \emph{text search} built from the predicted state's name. We then unified them---State nodes, \texttt{LEADS\_TO} transition edges, and state$\to$entity bridges stored in the same Neo4j database as Graphiti's content, with full-width (1536-d) embeddings end to end---and evaluated four retrieval designs holistically (latency, tokens, and dual-judge quality; 150 live handoffs and 40 judged samples per dataset; coverage-based adaptive prefetch breadth throughout, revisited in \S\ref{sec:breadth}). The v4--v6 rounds each rebuilt and re-ingested from scratch; the v7 round deliberately \emph{reused the v6 content graph} (and the same Supermemory documents), changing only the retrieval design, so that the v6$\to$v7 comparison is free of ingestion and re-extraction variance.
+
+\textbf{v4 --- read-time linking.} Each state is resolved \emph{once} to its most name-similar entities (cosine over entity name embeddings, persisted as scored \texttt{LINKED\_TO} edges with staleness-triggered re-resolution); retrieval walks the linked entity's fact neighborhood. \textbf{v5 --- write-time anchoring.} At ingestion the trajectory's state sequence is already known, so each episode is wired to \texttt{StateAnchor} nodes (\texttt{OCCURRED\_IN} edges) as it is stored; retrieval walks the anchor's recency-ranked episodes. v5 falls back to v4's links, then to text search. \textbf{v6 --- task-similarity anchoring.} Keeps v5's anchors but stores a task embedding on each episode at ingest and ranks an anchor's candidate episodes by cosine similarity to the \emph{current} task (embedded once per session, off the critical path), with a \emph{relevance floor}: anchor content is served only if the best episode's similarity clears 0.68 in Neo4j's normalized cosine space ($(\cos+1)/2$; calibration probes placed related precedent at ${\sim}0.80$ and unrelated at ${\sim}0.58$--$0.60$); otherwise retrieval falls through to semantic search. \textbf{v7 --- step granularity with a rolling task vector.} Two changes targeting the residual OpenHands ceiling. (i)~Each resolution step is stored as its own retrievable unit, \texttt{(:Episodic)-[:HAS\_STEP]->(:Step)} with a per-step embedding, so retrieval can return the specific past step matching the agent's current activity rather than the whole-issue blob. (ii)~A \emph{rolling} task vector, re-embedded from the agent's latest output each handoff (off the critical path), ranks steps \emph{within} the episodes that clear v6's floor; the floor itself keeps the v6 issue-vs-issue calibration untouched. The three most step-similar past steps become the bundle's primary content.
+
+\begin{table}[h]
+\centering
+\caption{Bridge mechanics and latency across the four rounds (150 live handoffs per dataset; amg latency charges misses their full backend cost). SM = Supermemory, measured paired within each round. v7 shares v6's content graph; its rolling step embedding (${\sim}363$\,ms) runs off the critical path and so does not enter served latency.}
+\label{tab:unified}
+\begin{tabular}{l rrrr rrrr}
+\toprule
+& \multicolumn{4}{c}{SWE-smith} & \multicolumn{4}{c}{OpenHands} \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+ & v4 & v5 & v6 & v7 & v4 & v5 & v6 & v7 \\
+\midrule
+Anchors / walks / fallbacks & 0/0/297 & 291/0/6 & 188/0/109 & 188/0/109 & 0/126/242 & 367/1/0 & 367/1/0 & 367/1/0 \\
+\quad of which floor rejects & --- & --- & 103 & 103 & --- & --- & 0 & 0 \\
+\quad bundles with step content & --- & --- & --- & 188 & --- & --- & --- & 367 \\
+Bundle build (avg) & 654\,ms & 24\,ms & 175\,ms & 166\,ms & 346\,ms & 4\,ms & 7\,ms & 12\,ms \\
+amg avg latency / handoff & 94.8\,ms & 43.3\,ms & 55.4\,ms & 61.4\,ms & 47.6\,ms & 1.1\,ms & 1.3\,ms & 1.8\,ms \\
+amg total blocking & 14.2\,s & 6.5\,s & 8.3\,s & 9.2\,s & 7.1\,s & 0.17\,s & 0.20\,s & 0.28\,s \\
+SM total blocking (paired) & 287\,s & 407\,s & 200\,s & 211\,s & 318\,s & 442\,s & 192\,s & 238\,s \\
+Prefetch hit rate & 86\% & 86\% & 86\% & 86\% & 90\% & 90\% & 90\% & 90\% \\
+Speculative waste & 53\% & 53\% & 53\% & 53\% & 62\% & 62\% & 62\% & 62\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{v4's failure mode: vocabulary mismatch.} Name-similarity linking presumes the KG contains entities whose \emph{names} resemble workflow states. It does not: states are activity words (\texttt{code\_editing}); extracted entities are domain objects (\texttt{MoneyWidget}). On SWE-smith \emph{zero} bundles were served by links (24 of 266 state--repo pairs linked at threshold 0.70, all with neighborhoods too thin to use); every prefetch paid the 654\,ms text-search fallback. \textbf{v5's resolution:} the bridge is recorded at write time from observation---the trajectory's states are known when its episode is stored---so it exists \emph{by construction}, requires no matching and no embedding call, and drove fallbacks to ${\le}6$ of ${\sim}370$ builds with 4--24\,ms construction.
+
+\begin{table}[h]
+\centering
+\caption{Dual-judge blind quality across the four rounds (40 samples per dataset per round; judges from different vendors, A/B order randomized). Mean usefulness 0--10 (head-to-head wins). v7 reuses v6's content graph, so the v6$\to$v7 change isolates step-granularity retrieval.}
+\label{tab:dualjudge}
+\begin{tabular}{ll rr rr rr rr}
+\toprule
+& & \multicolumn{2}{c}{v4} & \multicolumn{2}{c}{v5} & \multicolumn{2}{c}{v6} & \multicolumn{2}{c}{v7} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}
+Dataset & Judge & amg & SM & amg & SM & amg & SM & amg & SM \\
+\midrule
+SWE-smith & Claude & \textbf{5.22} (33) & 2.75 (4) & \textbf{4.15} (32) & 2.70 (7) & \textbf{5.35} (37) & 2.42 (1) & \textbf{6.08} (38) & 2.38 (2) \\
+SWE-smith & GPT    & \textbf{5.97} (35) & 3.50 (4) & \textbf{4.95} (24) & 4.12 (12) & \textbf{5.80} (33) & 3.42 (4) & \textbf{6.83} (38) & 3.12 (2) \\
+OpenHands & Claude & \textbf{2.65} (29) & 2.12 (10) & 1.00 (0) & \textbf{2.85} (40) & 2.20 (20) & 2.25 (16) & \textbf{2.41} (27) & 1.79 (5) \\
+OpenHands & GPT    & 2.75 (11) & \textbf{4.10} (29) & 0.60 (4) & \textbf{3.00} (31) & 1.68 (17) & \textbf{2.20} (22) & \textbf{2.75} (19) & 2.62 (20) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{What the dual-judge protocol revealed.} On SWE-smith the quality verdict is judge-robust in both rounds: graders from different vendors independently score \textsc{amg} a clear winner. On OpenHands, v4's verdict \emph{splits} (Claude 29--10 for \textsc{amg}; GPT 29--11 against)---i.e.\ the difference sits below the noise floor of LLM judging, and the earlier single-judge ``tie'' (\S\ref{sec:generalization}) was hiding grader dependence. Under v5 both judges agree \textsc{amg} \emph{loses} on OpenHands (0--40, 4--31): anchors rank a state's episodes by \emph{recency}, with no awareness of the current task, so on large real repositories they confidently inject well-formed but irrelevant past-issue text---which judges punish more severely than v4's thin-but-on-topic search results. On SWE-smith's self-similar synthetic repos the same mechanism retrieves relevant precedent, and quality holds.
+
+\textbf{The design law and its confirmation.} Bridge \emph{reliability} (does retrieval dependably reach content?) and content \emph{relevance} (is it about the current task?) are orthogonal. v4 had relevance without reliability (semantic matching, but the bridge usually failed to exist); v5 has reliability without relevance (the bridge always exists, but ranks blindly). Neither problem's solution solves the other---and v6, which composes them, validates the law: OpenHands recovers from the 0--40/4--31 collapse to judge-consistent parity (20--16 and 17--22; the Claude-judge means differ by 0.05), while SWE-smith reaches the study's most decisive quality verdict (37--1 and 33--4) with latency within tens of milliseconds of v5's (Table~\ref{tab:unified}).
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=11pt, width=0.85\textwidth, height=6cm,
+    ylabel={amg $-$ SM mean usefulness (OpenHands)},
+    symbolic x coords={v4 links, v5 recency anchors, v6 similarity + floor, v7 step granularity},
+    xtick=data, x tick label style={font=\small, text width=2.6cm, align=center},
+    ymajorgrids, nodes near coords, legend pos=south east,
+    enlarge x limits=0.18, ymin=-3, ymax=1.5, legend style={font=\small},
+    every node near coord/.append style={font=\footnotesize},
+]
+\addplot coordinates {(v4 links, 0.53) (v5 recency anchors, -1.85) (v6 similarity + floor, -0.05) (v7 step granularity, 0.62)};
+\addplot coordinates {(v4 links, -1.35) (v5 recency anchors, -2.40) (v6 similarity + floor, -0.52) (v7 step granularity, 0.13)};
+\legend{Claude judge, GPT judge}
+\end{axis}
+\end{tikzpicture}
+\caption{Collapse and recovery on the low-self-similarity workload: \textsc{amg}$-$SM mean-usefulness differential on OpenHands across the four retrieval designs, per judge. v5's reliable-but-blind anchors collapse quality; v6's task-similarity ranking recovers it to within judging noise of zero; v7's step-granularity content carries both judges above zero on this dataset.}
+\label{fig:v6recovery}
+\end{figure}
+
+Instructively, the two datasets recovered through \emph{different} halves of the v6 mechanism, visible in the floor-reject counts (Table~\ref{tab:unified}). On SWE-smith the floor fired on 103 of 297 builds: with only ${\sim}2$ episodes per synthetic repo, the anchored episode is often about a different bug, and rejecting it in favor of on-topic semantic search is what pushed quality \emph{above} the v4 result. On OpenHands the floor never fired---same-repo episodes all clear 0.68---and re-ranking alone did the work, surfacing the genuinely related precedent among each repo's ${\sim}10$ episodes where v5's recency ranking had grabbed an arbitrary recent one. Reliability and relevance each carried one dataset; neither alone suffices. OpenHands' absolute scores remain low for both systems (${\sim}2$ of 10), so v6 makes \textsc{amg} competitive there, not dominant---consistent with \S\ref{sec:generalization}'s finding that issue-level context is the binding constraint on that workload.
+
+\textbf{v7: content granularity is the third axis.} v6's residual OpenHands ceiling pointed past reliability and relevance to a third factor: even a correctly-ranked \emph{whole-issue} episode under-specifies an agent's hyper-specific next step in a large repository. v7 tests this by retrieving step-level units ranked by a rolling task vector, on the \emph{same content graph} v6 used---so any change is attributable to retrieval granularity alone, not re-extraction. Every served anchor bundle drew on step content (188/188 and 367/367; Table~\ref{tab:unified}), and the result moved on both datasets. On SWE-smith, both judges rose to the study's strongest verdict---6.08 and 6.83 mean usefulness, 38--2 head-to-head under each judge---refuting the worry that steps would crowd out the relationship facts that carried earlier rounds. On OpenHands, the persistent ceiling broke: \textsc{amg} reaches at-or-above Supermemory on \emph{both} judges on this dataset (Claude a clear win, 2.41 vs.\ 1.79, 27--5; GPT a dead heat with \textsc{amg}'s mean ahead, 2.75 vs.\ 2.62, 19--20), and usefulness per token now favors \textsc{amg} in all four judge$\times$dataset cells. Served latency is unchanged (the rolling embedding is off-path; Table~\ref{tab:unified}), and the hit rate and floor counts are identical to v6 by construction, since v7 touches only content, not the timing layer. Two honest bounds remain: OpenHands absolute scores are still low (${\sim}2.4$--$2.75$ of 10), so v7 makes \textsc{amg} competitive-to-winning there rather than dominant; and the judges still only partly agree on that dataset (a clear Claude win, a GPT dead heat), exactly the near-noise-floor regime the dual-judge protocol exists to expose. The clean claim is therefore ``\textsc{amg} $\ge$ Supermemory on both judges,'' and---because the content graph is shared with v6---the cross-round gain on SWE-smith and the OpenHands flip are attributable to step granularity rather than ingestion variance. Content relevance and content \emph{granularity} are thus distinct levers, and the study isolates each.
+
+\section{Experiment 7: Sizing Prefetch Breadth --- Hit Rate vs.\ Speculative Waste (v8)}
+\label{sec:breadth}
+
+Every round since v4 used the same breadth policy---build bundles for predicted states until their cumulative probability reaches 0.8, capped at three---and its two outputs never moved: hit rates pinned at 86\%/90\%, and 53--62\% of bundles built but never consumed. Breadth is the one lever the v4--v7 arc never touched, and it admits an unusually cheap experiment: breadth decides only \emph{which} predicted states get bundles, never what is in them (a miss rebuilds identical facts reactively), so candidate policies can be swept \emph{offline} by replaying the prequential prediction stream against the transition store alone---no hosted API, no embeddings, no judges. Nine policies were scored simultaneously on the identical prediction stream; the incumbent policy's simulated counters reproduced the v7 live round exactly (276 built / 147 wasted / 86.0\% hit on SWE-smith; 353/218/90.0\% on OpenHands), validating the simulator.
+
+\begin{table}[h]
+\centering
+\caption{Offline breadth-policy sweep (150 measured handoffs per dataset; identical prediction stream for all policies; simulator validated by exactly reproducing the v7 live counters under the incumbent policy).}
+\label{tab:breadth}
+\begin{tabular}{l rr rr}
+\toprule
+& \multicolumn{2}{c}{SWE-smith} & \multicolumn{2}{c}{OpenHands} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Policy & Hit rate & Waste & Hit rate & Waste \\
+\midrule
+Coverage 0.8 (v4--v7 incumbent) & 86.0\% & 53.3\% & 90.0\% & 61.8\% \\
+Per-bundle floor $p\ge0.25$ & 84.7\% & 43.8\% & 85.3\% & 55.4\% \\
+Per-bundle floor $p\ge0.30$ & 83.3\% & 34.2\% & 82.7\% & 52.5\% \\
+Per-bundle floor $p\ge0.40$ & 82.7\% & 30.3\% & 58.0\% & 46.3\% \\
+Top-1 only & 83.3\% & 32.4\% & 58.7\% & 49.7\% \\
+Entropy-sized $k$ (.45/.80) $\to$ \textbf{v8} & \textbf{91.3\%} & 58.1\% & \textbf{92.7\%} & 64.5\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three findings (Table~\ref{tab:breadth}). \textbf{(1)~Entropy gating, proposed as a waste cut, is refuted for that purpose---and useful for the opposite one.} Sizing $k$ by the normalized Shannon entropy of the candidate distribution (1 bundle when peaked, 3 when near-flat) \emph{increases} waste, because diffuse distributions---exactly the wasteful case---earn $k{=}3$ more often than the coverage cut allowed. But the same mechanism makes it the only swept policy to \emph{raise} hit rate, going wider precisely when the prediction is uncertain and the coverage rule would have stopped one bundle short of the eventual next state. \textbf{(2)~A per-bundle probability floor is the only lever that cuts waste, and the trade is monotone.} A bundle's consumption probability is its own $p$, so refusing low-$p$ bundles cuts waste directly---but the exchange rate differs by workload: SWE-smith trades well (floor 0.30: waste $53{\to}34\%$ for $-2.7$ points of hit rate) while OpenHands trades badly (its diffuse transitions mean rank-2/3 bundles carry roughly a third of its hits, and aggressive floors collapse it to 58\%). Waste near 55\% on OpenHands is structural at ${\ge}85\%$ hit rate, not a policy defect. \textbf{(3)~There is no dominant policy, only a frontier}, and the operating point is a deployment cost ratio: a wasted bundle costs off-critical-path compute; a missed handoff costs on-critical-path latency. Prioritizing hit rate, v8 ships the entropy-sized policy.
+
+\textbf{Live confirmation.} Re-running the full live protocol of \S\ref{sec:unified} under v8 (transition layer reset and rebuilt from the train split; content graph, Supermemory corpus, and quality verdicts unchanged---breadth does not alter bundle content) matched the simulation exactly: 91.3\% hit rate with 327 bundles built / 189 wasted on SWE-smith (simulated: 327/190), and 92.7\% with 392/253 on OpenHands (simulated: 392/253). These are the largest prediction-layer gains since v4 ($86{\to}91.3$ and $90{\to}92.7$ points of hit rate), and they compound into the latency column for free: fewer misses means fewer reactive rebuilds on the critical path, so total blocking fell from 9.21\,s to 8.11\,s (SWE-smith) and 0.276\,s to 0.146\,s (OpenHands, now below 1\,ms per handoff on average) against paired Supermemory runs of 199\,s and 252\,s. The bridge counters scale with build volume as expected (anchors$+$walks$+$fallbacks $=$ 340 $=$ 327 prefetch builds $+$ 13 reactive miss builds) with mechanics otherwise identical to v7---every served anchor bundle again carried step content.
+
+\section{Discussion}
+
+\textbf{Scorecard.} \emph{Latency: confirmed, with honest miss accounting.} Anticipation removes retrieval from the critical path on a fraction of handoffs equal to the hit rate (86--93\% across three datasets and two agent frameworks, lifted to 91--93\% on the unified graph by v8's entropy-sized breadth; twelve paired Supermemory measurements). Under v5--v8, where misses are charged their full backend cost, total blocking is 0.15--9.2\,s per 150 handoffs against the production API's 192--442\,s. \emph{Token management: confirmed once content is right.} Injection volume ranges from a tie to a 2$\times$ win; injected-token \emph{quality} wins judge-robustly on workflow-similar data in every round---peaking at 38--2 under both judges in v7---and, once anchor content is task-ranked (v6) and served at step granularity (v7), reaches at-or-above the production API on \emph{both} judges even on the hard low-self-similarity workload, with usefulness per token favoring \textsc{amg} in all four judge$\times$dataset cells. Here content relevance and granularity, not the timing layer, are the binding constraints (\S\ref{sec:unified}). Speculative waste is now a characterized dial rather than an open cost: the v8 sweep traced its full frontier against hit rate (per-bundle probability floors reach 30--52\% waste at 1--7 points of hit rate; \S\ref{sec:breadth}), and the shipped configuration deliberately sits at the hit-rate-maximizing end (58--65\% waste) because wasted bundles cost off-path compute while misses cost on-path latency. \emph{Generalization: confirmed.} Zero-config adaptation to an unseen framework matched or beat the hand-written adapter (\S\ref{sec:generalization}).
+
+\textbf{The right architecture is a layer, not a system.} The quality experiment makes the strategic point empirically: the anticipation layer should sit \emph{on top of} whichever content backend is strongest (Graphiti here; Supermemory's own API would also serve), deciding when and for what to fetch. A reactive architecture cannot replicate this without adding the transition layer.
+
+\textbf{The operating envelope is the headline for practitioners} (Fig.~\ref{fig:envelope}). Anticipation accuracy is set by (i)~state-extraction consistency and (ii)~workflow-history depth. Tool calls and pipeline stages are consistent for free; prose is not. The actionable design rule for agent frameworks: \emph{agents should emit structured state} (a one-line output convention), which moves live systems onto the 93\% curve without any modeling change.
+
+\section{Limitations}
+D1 covers a single developer (53 sessions). Quality judging used a single LLM judge (blind and order-randomized, but model-graded). The live latency comparison includes network RTT for the hosted system and not for ours; we therefore base claims on the backend-independent hit-rate formulation. The D2 state space is small (19 states), inflating top-3 baselines; the top-1 margin (+39.7 points) is the more meaningful gap. The e2e experiment is small (12 handoffs/cell) and its wall-clock is noise-dominated by agent-call variance; we report blocked-time as the controlled metric. Retrieval quality of the underlying backends was compared only via the proxy judge, not by re-executing agents with injected context. D3's zero-config top-3 saturation partly reflects its small state space (17 states); the top-1 margin over baseline (+45.6 points) is the meaningful figure. The round-3 quality tie comes with low absolute scores for both systems, indicating the issue-level-context paradigm itself, not either implementation, is the binding constraint on that workload. Supermemory's measured latency varied substantially across measurement days (round means 1.17--2.95\,s; p95 up to 7.6\,s; one 503 outage)---all comparisons are within-round paired, but absolute hosted-API figures should be read as snapshots. The v4 OpenHands quality split between judges shows that single-LLM-judge verdicts on closely matched systems are unreliable; we report per-judge results throughout \S\ref{sec:unified} for this reason. The v6 relevance floor (0.68) was calibrated on a handful of probe pairs and asserted, not swept. Cross-round comparisons among v4--v6 inherit fresh-ingest (re-extraction) variance alongside the design change; the v6$\to$v7 comparison is the exception---it reuses v6's content graph, so it isolates retrieval granularity---but its absolute Supermemory scores still drift with hosted-backend and judge non-determinism, so the v6$\to$v7 reading relies on the within-round paired verdict and the fixed-graph \textsc{amg} gain rather than on cross-round SM deltas. v7's OpenHands result remains an at-or-above-parity outcome at low absolute scores (${\sim}2.4$--$2.75$ of 10) with partial judge agreement (a clear Claude win, a GPT dead heat), not a decisive win; six of the 40 OpenHands samples failed the Claude judge and are excluded from its mean. The v8 breadth policy was \emph{selected} by the offline sweep on the same 150-handoff test replay later used for its live confirmation; the exact simulation--live match demonstrates the simulator's fidelity (the prediction stream is deterministic given the transition store), not out-of-sample generalization of the .45/.80 entropy thresholds, which should be re-validated on unseen workloads. v8's quality rows reuse v7's verdicts; this is valid because breadth changes only which bundles are built, never their content---misses rebuild identical facts reactively---but it does mean v8 contributes no new quality evidence.
+
+\section{Future Work}
+(1)~A structured-state output protocol for agent frameworks, predicted to recover replay-level hit rates live; (2)~pushing content granularity below the step---v7's step-level retrieval raised the OpenHands floor but absolute scores there remain low, so sub-step or symbol-level units are the next lever; (3)~waste reduction beyond the swept frontier---per-bundle floors already reach 30--52\% waste at modest hit cost (\S\ref{sec:breadth}), but OpenHands' ${\sim}55\%$ floor appears structural (rank-2/3 bundles carry a third of its hits), so cutting it further likely requires sharper distributions, not sharper policies; (4)~calibration sweeps for the asserted thresholds: the confidence gate ($p\ge0.4$), the v6 relevance floor (0.68), and the v8 entropy cutoffs (.45/.80) on unseen workloads, plus decay under workflow drift; (5)~richer transition modeling---v8's hit-rate gain came from breadth alone, while the simple count-based transition model is untouched since v1; longer-context or duration-aware states are the unexplored lever behind the remaining 7--9\% of misses; (6)~packaging as backend-agnostic middleware (\texttt{fact\_source} adapters for Graphiti, Supermemory, Mem0) with the dashboard metric ``\% of retrievals served before they were asked.''
+
+\section{Conclusion}
+Treating KG nodes as workflow states turns a memory store into a predictor. On real agent workloads the resulting anticipation layer serves 91--93\% of handoffs before they ask---including on an agent framework it was never tuned on, with zero adaptation code---and, with write-time anchoring unifying timing and content in one graph, reduces total retrieval blocking to 0.15--9.2\,s per 150 handoffs against a production memory API's 192--442\,s, at quality that wins under both judges where workflows recur and reaches at-or-above the production API on the hard real-repository workload once content is served at step granularity. The same experiments that validate the architecture also bound it, twice over: prediction accuracy is the accuracy of state extraction times the depth of workflow history, and retrieval quality decomposes into three orthogonal factors---bridge reliability, content relevance, and content granularity---that v4--v7 isolate one at a time, each failure diagnosed and converted into the next iteration's design; a final offline sweep then converts the timing layer's last free parameter, prefetch breadth, from an assumption into a measured frontier. Within multi-agent pipelines, where structure is abundant and handoffs are many, anticipatory memory converts dead retrieval time into throughput.
+
+\begin{thebibliography}{9}
+\bibitem{zep} Rasmussen, P.\ et al. \emph{Zep: A Temporal Knowledge Graph Architecture for Agent Memory.} 2025. Graphiti: \url{https://github.com/getzep/graphiti}.
+\bibitem{mem0} Chhikara, P.\ et al. \emph{Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory.} arXiv:2504.19413, 2025.
+\bibitem{supermemory} Supermemory. \emph{Memory API for the AI era.} \url{https://supermemory.ai}, accessed June 2026.
+\bibitem{memgpt} Packer, C.\ et al. \emph{MemGPT: Towards LLMs as Operating Systems.} arXiv:2310.08560, 2023.
+\bibitem{graphrag} Edge, D.\ et al. \emph{From Local to Global: A Graph RAG Approach to Query-Focused Summarization.} arXiv:2404.16130, 2024.
+\bibitem{swesmith} Yang, J.\ et al. \emph{SWE-smith: Scaling Data for Software Engineering Agents.} 2025. Trajectories: \texttt{SWE-bench/SWE-smith-trajectories}.
+\bibitem{swehero} NVIDIA. \emph{SWE-Hero OpenHands Trajectories.} 2025. Dataset: \texttt{nvidia/SWE-Hero-openhands-trajectories}.
+\end{thebibliography}
+
+\appendix
+\section{Reproducibility}
+All experiments are reproducible from the project repository, organized by system version. \texttt{coverage\_report.py} (D1 parsing and ontology coverage); \texttt{predict\_eval.py} (D1 prediction); \texttt{swe\_eval.py} (D2 download, induced ontology, prediction, Supermemory comparison); \texttt{supermemory\_compare.py} (D1 live head-to-head); \texttt{quality\_eval.py} and \texttt{graphiti\_v2.py} (blind quality rounds; Graphiti ingestion); \texttt{pipeline\_e2e.py} (live four-cell pipeline); \texttt{openhands\_eval.py} (D3 download, zero-config vs.\ mapped prediction, live Supermemory comparison, Graphiti ingestion and round-3 quality collection); the unified-graph module (v4--v7: Neo4j-backed transitions, scored state--entity links, write-time anchors, per-episode task embeddings, task-similarity-ranked retrieval with the relevance floor, and v7's \texttt{HAS\_STEP} step nodes with the rolling task vector) and the holistic-evaluation harness (ingest/wire/wire-steps/build/latency/quality phases, the transition-layer reset that reproduces a prior round's starting conditions, and the dual-judge protocol; v4--v6 results archived separately, v7 latency archived, v8 in the base files). The v7 round backfills step nodes onto the v6 content graph, resets only the transition layer, and rebuilds transitions from the train split, so its content graph and Supermemory corpus are identical to v6's. The offline breadth-policy sweep (Neo4j-only; no hosted API or embedding calls) selects the shipped policy, \texttt{predict\_entropy\_adaptive}. The v8 live round re-runs only the latency phase (reset, rebuild, replay)---breadth does not alter bundle content, so v7's quality samples and dual-judge verdicts carry over unchanged. The core library is dependency-free Python; the content backend uses Neo4j~5 (Docker) and \texttt{graphiti-core}~0.29.2 with OpenAI \texttt{gpt-4.1-mini} extraction and \texttt{text-embedding-3-small}. Quality judging used two blind graders from different vendors (Claude Sonnet via headless CLI and OpenAI \texttt{gpt-4.1-mini}), contexts A/B order-randomized. Prequential protocol throughout: test transitions are predicted before they are learned; ontologies are induced from training splits only.
+
+\end{document}

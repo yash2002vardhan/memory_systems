@@ -161,5 +161,3 @@ CODING_ONTOLOGY: tuple[OntologyNode, ...] = (
     _a("git_operations"),
     _a("web_research"),
 )
-
-ONTOLOGY_BY_NAME: dict[str, OntologyNode] = {n.name: n for n in CODING_ONTOLOGY}
