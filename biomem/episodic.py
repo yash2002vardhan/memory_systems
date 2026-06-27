@@ -51,6 +51,19 @@ class EpisodicStore:
         lo, hi = float(x.min()), float(x.max())
         return (x - lo) / (hi - lo + 1e-9)
 
+    def recent(self, n_sessions: int = 3) -> list[Event]:
+        """Working-memory window: verbatim events from the most recent `n_sessions`
+        (by meta['session'] index), in original order. Falls back to the last
+        `n_sessions` events if no session ids are present."""
+        if not self.events:
+            return []
+        seen = [s for s in dict.fromkeys(e.meta.get("session") for e in self.events)
+                if s is not None]
+        if not seen:
+            return self.events[-n_sessions:]
+        keep = set(seen[-n_sessions:])
+        return [e for e in self.events if e.meta.get("session") in keep]
+
     def retrieve(self, query: str, k: int = 5) -> list[Event]:
         if not self.events:
             return []

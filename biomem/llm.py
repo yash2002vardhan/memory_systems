@@ -73,6 +73,27 @@ def make_embedder():
     return OpenAIEmbedder(model=c["embed_model"], base_url=c["base_url"], api_key=c["api_key"])
 
 
+_RERANKER = None
+
+
+def make_reranker():
+    """Local, free cross-encoder reranker (fastembed bge-reranker-base) — the same
+    model Supermemory uses. Module-cached (one load per process). Returns a callable
+    (query, list[str]) -> list[float] relevance scores."""
+    global _RERANKER
+    if _RERANKER is None:
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+        model_name = os.environ.get("BIOMEM_RERANK_MODEL", "BAAI/bge-reranker-base")
+        cache_dir = os.environ.get("FASTEMBED_CACHE", str(Path.home() / ".cache" / "fastembed"))
+        model = TextCrossEncoder(model_name=model_name, cache_dir=cache_dir)
+
+        def _rerank(query: str, docs: list[str]) -> list[float]:
+            return list(model.rerank(query, docs)) if docs else []
+
+        _RERANKER = _rerank
+    return _RERANKER
+
+
 def chat(system: str, user: str) -> str:
     r = _client().chat.completions.create(
         model=config()["chat_model"],

@@ -8,12 +8,13 @@ into an LLM reader.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from biomem import llm
+from biomem import llm, retrieval
 from biomem.episodic import EpisodicStore
 from biomem.semantic import SemanticStore
 
@@ -22,6 +23,11 @@ def _session_text(session) -> str:
     if isinstance(session, str):
         return session
     return "\n".join(f"{t.get('role', '')}: {t.get('content', '')}" for t in session)
+
+
+def _stamp_key(rendered: str) -> str:
+    """Sort key from a '[timestamp] body' string (undated sorts first)."""
+    return rendered[1:rendered.index("]")] if rendered.startswith("[") and "]" in rendered else ""
 
 
 def _reader(question: str, context: str, question_date=None) -> str:
@@ -39,6 +45,11 @@ class MemorySystem:
         self.embedder = embedder or llm.make_embedder()
         self.episodic = EpisodicStore(self.embedder)
         self.semantic = SemanticStore(self.embedder)
+        # working-memory window size (sessions kept verbatim); 0 = off (the default —
+        # the n=70 ablation showed it neutral-to-harmful; reranker is the kept lever).
+        # Set BIOMEM_WINDOW>0 to re-enable.
+        self.window_sessions = int(os.environ.get("BIOMEM_WINDOW", "0"))
+        self.use_reranker = os.environ.get("BIOMEM_RERANK", "1") != "0"
 
     def ingest(self, sessions, dates=None, user_id: str = "user", consolidate: bool = True) -> None:
         """sessions: list of either raw strings or lists of {role, content} turns.
@@ -60,14 +71,26 @@ class MemorySystem:
             self.semantic.consolidate_batch(pending)
 
     def answer(self, question: str, question_date=None, k: int = 6, use_facts: bool = True) -> str:
-        fact_objs = self.semantic.retrieve(question, k=k) if use_facts else []
-        fact_objs = sorted(fact_objs, key=lambda f: str(f.ts or ""))   # chronological → latest last
-        facts = SemanticStore.render(fact_objs)
-        events = EpisodicStore.render(self.episodic.retrieve(question, k=k))
+        if not use_facts:
+            # flat-RAG baseline: episodic dense+BM25 only (no consolidation/window/rerank)
+            events = EpisodicStore.render(self.episodic.retrieve(question, k=k))
+            ctx = "Relevant past messages:\n" + "\n".join(f"- {x}" for x in events) if events else ""
+            return _reader(question, ctx or "(no memory)", question_date)
+
+        # biomem: reranked hybrid retrieval over the fact ledger + episodic events,
+        # plus a recent verbatim working-memory window.
+        reranker = llm.make_reranker() if self.use_reranker else None
+        retrieved = retrieval.search(question, self.semantic, self.episodic,
+                                     self.embedder, reranker, k=k)
+        retrieved = sorted(retrieved, key=_stamp_key)   # chronological for the A4 reader
+        window = EpisodicStore.render(self.episodic.recent(self.window_sessions)) \
+            if self.window_sessions > 0 else []
+        shown = set(retrieved)
+        window = [w for w in window if w not in shown]   # de-dup against retrieved
         ctx = ""
-        if facts:
-            ctx += ("Known facts (chronological; prefer the most recent if they conflict):\n"
-                    + "\n".join(f"- {x}" for x in facts) + "\n\n")
-        if events:
-            ctx += "Relevant past messages:\n" + "\n".join(f"- {x}" for x in events)
+        if retrieved:
+            ctx += ("Relevant memory (chronological; prefer the most recent if they conflict):\n"
+                    + "\n".join(f"- {x}" for x in retrieved) + "\n\n")
+        if window:
+            ctx += "Most recent conversation:\n" + "\n".join(f"- {x}" for x in window)
         return _reader(question, ctx or "(no memory)", question_date)

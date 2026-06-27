@@ -17,47 +17,14 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from biomem import llm
 
-EXTRACT_PROMPT = """Extract durable, long-term facts about the user from this chat session — the kind of
-stable information that would still be true and useful weeks or months from now.
-
-INCLUDE:
-- Stated preferences (likes, dislikes, communication style, formatting preferences)
-- Stable attributes (profession, location, skills, languages, ongoing projects, relationships, pets)
-- Decisions or commitments the user made (e.g. "decided to switch careers," "quit smoking")
-- Long-running goals, constraints, or context (e.g. "training for a marathon in May," "managing a team of 5")
-- Recurring patterns explicitly stated by the user (e.g. "I always review PRs on Fridays")
-
-EXCLUDE:
-- One-off task details, transient requests, or anything specific to this single session's task
-- Small talk, pleasantries, or emotional reactions tied to a single moment
-- Anything Claude/the assistant said — only extract facts about the user or their world
-- Speculation or inference beyond what the user explicitly stated or clearly implied
-- Sensitive attributes (health conditions, mental health, sexual orientation, religion, immigration status,
-  legal issues) UNLESS the user is clearly stating them as a stable, ongoing fact relevant to future help
-  (e.g. "I'm a type 1 diabetic" is fine to keep; a single vented frustration about a doctor's visit is not)
-
-HANDLING UPDATES:
-- If a fact appears to update or contradict an earlier one in the same session (e.g. moved cities, changed jobs),
-  extract only the current/latest state, not the outdated one.
-
-GRANULARITY:
-- Each fact should be a single, atomic, self-contained statement (don't bundle multiple facts into one entry)
-- Prefer fewer, higher-confidence facts over many speculative ones
-- If nothing durable is present, return an empty list — do not invent facts to fill space
-
-SCHEMA:
-- "subject": a short, stable, lowercase snake_case key suitable for deduplication across sessions
-  (e.g. "occupation", "home_location", "dietary_preference") — reuse common keys rather than inventing
-  near-duplicates
-- "statement": the fact itself, written as a clear, third-person, standalone sentence (e.g. "User works as
-  a backend engineer at a fintech startup")
+EXTRACT_PROMPT = """Extract durable, long-term facts about the user/world from this
+chat session — preferences, attributes, decisions, and states worth remembering for
+future sessions. Ignore small talk and one-off task minutiae.
 
 Session:
 {session}
 
-Return ONLY valid JSON in this exact format, with no preamble or commentary:
-{{"facts": [{{"subject": "<key>", "statement": "<fact>"}}]}}
-If no durable facts are present, return: {{"facts": []}}"""
+Return ONLY JSON: {{"facts": [{{"subject": "<short stable key>", "statement": "<the fact>"}}]}}"""
 
 
 @dataclass
@@ -85,9 +52,14 @@ class SemanticStore:
             return []
 
     def _ingest_facts(self, facts: list, ts, session_id) -> int:
-        """Add extracted facts to the store (serial; preserves update-resolution order)."""
+        """Add extracted facts to the store (serial; preserves update-resolution order).
+        Robust to the LLM returning a fact as a bare string or other non-dict shapes."""
         added = 0
         for f in facts:
+            if isinstance(f, str):
+                f = {"statement": f}          # bare-string fact -> no subject key
+            elif not isinstance(f, dict):
+                continue                       # skip anything else (list/None/etc.)
             stmt = str(f.get("statement", "")).strip()
             if not stmt:
                 continue

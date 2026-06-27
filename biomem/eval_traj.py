@@ -66,29 +66,35 @@ def replay_pipeline(train_n, test_n, seed=42):
             "build_ms": 0.0}
 
 
-# ---------- agent workload (REAL ToolBench tool-call chains) -----------------
+# ---------- agent workload (REAL agent action chains) ------------------------
 
-def replay_agent(dataset: str, granularity: str, n: int):
-    from biomem.toolbench import load_chains
-    chains = load_chains(n, granularity)
+def _build_predictor(kind: str, order: int, train):
+    from biomem.transitions_ngram import NGramPredictor
+    if kind == "gru":
+        from biomem.gru_predictor import GRUPredictor
+        print("  training GRU predictor backend...")
+        return GRUPredictor().fit(train)
+    return NGramPredictor(order=order).fit(train)
+
+
+def replay_agent(dataset: str, granularity: str, n: int, order: int = 2,
+                 predictor: str = "ngram"):
+    # state sequences for any wired dataset (toolbench/swe/openhands/alfworld)
+    from biomem.eval_ceiling import load_sequences
+    chains = load_sequences(dataset, granularity)[:n]
     if not chains:
         sys.exit("no multi-step chains loaded (download more rows?)")
-    from collections import OrderedDict, defaultdict
+    from collections import OrderedDict
     split = int(len(chains) * 0.7)
     train, test = chains[:split], chains[split:]
     cache_size = 5
 
-    # transition counts (incl. self-loops) for PREDICTING the next tool
-    trans: dict = defaultdict(lambda: defaultdict(int))
-    for seq in train:
-        for a, b in zip(seq, seq[1:]):
-            trans[a][b] += 1
-
-    def predict_next(s, k=3):
-        return [x for x, _ in sorted(trans.get(s, {}).items(), key=lambda kv: -kv[1])[:k]]
+    # next-action predictor. ngram (cheap, last 1-2 states) or gru (full prefix; only
+    # worth it on long + high-entropy workloads). Both expose predict_prefix.
+    model = _build_predictor(predictor, order, train)
 
     # cache model: a bounded LRU holding recently-used docs (RETENTION) + the
-    # predicted-next docs (PREFETCH). A repeated API hits via retention; a new tool
+    # predicted-next docs (PREFETCH). A repeated action hits via retention; a new one
     # hits only if predicted. This is how a real per-call doc cache behaves.
     hits = handoffs = prefetched = 0
     rep_hits = reps = pred_hits = news = 0
@@ -113,14 +119,16 @@ def replay_agent(dataset: str, granularity: str, n: int):
                     news += 1
                     pred_hits += hit
             warm(state)                       # retention: just-used doc stays warm
-            for p in predict_next(state):     # prefetch predicted-next docs
+            for p in model.predict_prefix(seq[:i + 1]):   # prefetch predicted-next docs
                 warm(p)
                 prefetched += 1
-    print(f"  retention (repeated-API): {rep_hits}/{reps} hit | "
-          f"prediction (new tool): {pred_hits}/{news} hit")
+    tag = predictor + (f"-o{order}" if predictor == "ngram" else "")
+    print(f"  retention (repeated): {rep_hits}/{reps} hit | "
+          f"prediction (new): {pred_hits}/{news} hit | predictor={tag}")
     return {"hit_rate": hits / handoffs if handoffs else 0, "handoffs": handoffs,
             "waste": (max(0, prefetched - hits), prefetched), "build_ms": 0.0,
-            "chains": len(chains)}
+            "chains": len(chains),
+            "retention": (rep_hits, reps), "prediction": (pred_hits, news)}
 
 
 # ---------- reporting --------------------------------------------------------
@@ -149,14 +157,19 @@ def report(title, r, backend_ms, depths, agent_ms=500.0):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--workload", choices=("pipeline", "agent"), default="pipeline")
-    p.add_argument("--dataset", default="toolbench", help="agent workload source")
-    p.add_argument("--granularity", choices=("api", "tool"), default="api",
-                   help="agent state granularity")
+    p.add_argument("--dataset", default="toolbench",
+                   help="agent source: toolbench|swe|openhands|alfworld")
+    p.add_argument("--granularity", default="api",
+                   help="toolbench: api|tool  swe/openhands: coarse|fine  alfworld: verb|action")
     p.add_argument("--n", type=int, default=20, help="chains (agent workload)")
     p.add_argument("--train", type=int, default=300)
     p.add_argument("--test", type=int, default=150)
     p.add_argument("--backend-ms", default="5,140,800")
     p.add_argument("--depths", default="1,5,10")
+    p.add_argument("--order", type=int, choices=(1, 2), default=2,
+                   help="ngram transition order: 1=Markov, 2=(prev,cur) with backoff")
+    p.add_argument("--predictor", choices=("ngram", "gru"), default="ngram",
+                   help="next-action predictor backend (gru only worth it long+high-entropy)")
     a = p.parse_args()
     backend = [float(x) for x in a.backend_ms.split(",")]
     depths = [int(x) for x in a.depths.split(",")]
@@ -165,8 +178,8 @@ def main():
                replay_pipeline(a.train, a.test), backend, depths)
     else:
         n = a.n if a.n != 20 else 10 ** 9   # default: use all loaded chains
-        r = replay_agent(a.dataset, a.granularity, n)
-        report(f"REAL agent tool-call chains ({a.dataset}, {a.granularity}-level, "
+        r = replay_agent(a.dataset, a.granularity, n, a.order, a.predictor)
+        report(f"REAL agent chains ({a.dataset}, {a.granularity}-level, "
                f"{r['chains']} chains)", r, backend, depths)
 
 

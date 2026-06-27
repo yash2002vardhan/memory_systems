@@ -19,7 +19,7 @@ Usage: python -m biomem.eval_throughput [--n 15 --backend-ms 140,500,800 --agent
 import argparse
 import sys
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
@@ -27,18 +27,7 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from biomem.toolbench import load_chains
-
-
-def _train(chains):
-    trans = defaultdict(lambda: defaultdict(int))
-    for seq in chains:
-        for a, b in zip(seq, seq[1:]):
-            trans[a][b] += 1
-    return trans
-
-
-def _predict(trans, s, k=3):
-    return [x for x, _ in sorted(trans.get(s, {}).items(), key=lambda kv: -kv[1])[:k]]
+from biomem.transitions_ngram import NGramPredictor
 
 
 def reactive_wall(seq, backend_s, agent_s):
@@ -49,7 +38,7 @@ def reactive_wall(seq, backend_s, agent_s):
     return perf_counter() - t0
 
 
-def anticipatory_wall(seq, trans, backend_s, agent_s, cache_size=5):
+def anticipatory_wall(seq, model, backend_s, agent_s, cache_size=5):
     cache: OrderedDict = OrderedDict()
 
     def warm(s):
@@ -69,7 +58,8 @@ def anticipatory_wall(seq, trans, backend_s, agent_s, cache_size=5):
                 else:
                     time.sleep(backend_s)   # miss → blocking fetch
             warm(state)                     # retention
-            preds = _predict(trans, state)
+            prev = seq[i - 1] if i > 0 else None
+            preds = model.predict(prev, state)
             # agent compute for this step, WHILE prefetching predicted-next (real overlap)
             fut = ex.submit(time.sleep, backend_s) if preds else None
             time.sleep(agent_s)
@@ -88,23 +78,25 @@ def main():
     p.add_argument("--scale", type=float, default=0.25,
                    help="shrink real sleeps (ratios preserved) so the demo runs fast")
     p.add_argument("--granularity", default="api")
+    p.add_argument("--order", type=int, choices=(1, 2), default=2,
+                   help="transition order: 1=Markov, 2=(prev,cur) with backoff")
     a = p.parse_args()
 
     chains = load_chains(10 ** 9, a.granularity)
     split = int(len(chains) * 0.7)
     train, test = chains[:split], chains[split:split + a.n]
-    trans = _train(train)
+    model = NGramPredictor(order=a.order).fit(train)
     agent_s = a.agent_ms / 1000 * a.scale
 
     print(f"measured throughput | {len(test)} real ToolBench chains | "
-          f"agent think-time={a.agent_ms:.0f}ms | sleeps scaled x{a.scale}")
+          f"agent think-time={a.agent_ms:.0f}ms | sleeps scaled x{a.scale} | order={a.order}")
     print(f"{'backend':>9}{'reactive':>12}{'anticipatory':>14}{'speedup':>9}{'hit':>7}")
     for bms in [float(x) for x in a.backend_ms.split(",")]:
         backend_s = bms / 1000 * a.scale
         react = sum(reactive_wall(s, backend_s, agent_s) for s in test)
         antic = hh = 0.0
         for s in test:
-            w, h = anticipatory_wall(s, trans, backend_s, agent_s)
+            w, h = anticipatory_wall(s, model, backend_s, agent_s)
             antic += w
             hh += h
         print(f"{bms:>7.0f}ms{react:>10.2f}s{antic:>12.2f}s{react / antic:>8.2f}x{hh / len(test):>7.0%}")
